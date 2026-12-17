@@ -1,0 +1,16 @@
+[project]
+name = "repo-analyst"
+version = "0.1.0"
+description = "Read-only technical analysis of GitHub and local repositories"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

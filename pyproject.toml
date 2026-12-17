@@ -3,7 +3,13 @@ name = "repo-analyst"
 version = "0.1.0"
 description = "Read-only technical analysis of GitHub and local repositories"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "langchain>=1,<2",
+    "langchain-ollama>=1,<2",
+    "langchain-openai>=1,<2",
+    "pydantic>=2,<3",
+    "typer>=0.16,<1",
+]
 
 [dependency-groups]
 dev = ["pytest>=8,<10"]

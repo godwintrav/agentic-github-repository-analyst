@@ -83,9 +83,10 @@ def _path_parts(path: str) -> list[str]:
 class RepositoryExplorer:
     """Index one repository and expose read-only tools using relative POSIX paths."""
 
-    def __init__(self, repository: Repository):
-        """Index the repository and prepare lookups for files, directories, and manifests."""
+    def __init__(self, repository: Repository, *, source_filter: Callable[[str], str] | None = None):
+        """Index the repository and optionally filter source text before returning excerpts."""
         self.repository = repository
+        self._source_filter = source_filter
         self._files, self._directories = self._index()
         self._file_set = set(self._files)
         self._directory_set = set(self._directories)
@@ -162,6 +163,8 @@ class RepositoryExplorer:
             source = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
         except UnicodeDecodeError as exc:
             raise _UnreadableText(f"File is not UTF-8 text: {path!r}") from exc
+        if self._source_filter is not None:
+            source = self._source_filter(source)
         return source.removesuffix("\n").split("\n") if source else []
 
     def _directory_prefix(self, directory: str) -> str:

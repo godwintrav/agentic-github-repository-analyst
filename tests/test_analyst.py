@@ -1,8 +1,12 @@
+import json
+from pathlib import Path
+
 import pytest
-from langchain.messages import AIMessage
+from langchain.messages import AIMessage, ToolMessage
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 
 from repo_analyst.analyst import run_analysis
+from repo_analyst.report import render_report
 from repo_analyst.repository_tools import open_repository_run
 from repo_analyst.request import AnalysisRequest
 
@@ -10,9 +14,16 @@ from repo_analyst.request import AnalysisRequest
 class ScriptedAnalyst(FakeMessagesListChatModel):
     """Provide deterministic LangChain chat messages without a provider."""
 
+    tool_history: tuple[ToolMessage, ...] = ()
+
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
         """Accept LangChain's tool and response-schema bindings for scripted messages."""
         return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        """Capture actual tool results received before returning the next scripted message."""
+        self.tool_history = tuple(message for message in messages if isinstance(message, ToolMessage))
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
 def _tool_call(name, call_id, args):
@@ -83,3 +94,81 @@ def test_agent_keeps_progress_on_budget_exhaustion(git_repo, limits, reason):
     assert result.draft is None
     assert result.plan == [{"content": "Read source", "status": "in_progress"}]
     assert result.coverage["file_count"] == 1
+
+
+def test_full_analysis_renders_only_supported_fixture_findings():
+    """Trace planning, a recoverable read error, coverage, and citation validation end to end."""
+    fixture = Path(__file__).parent / "fixtures" / "analyst_repository"
+    observation = {
+        "category": "architecture", "title": "Application entry point",
+        "severity": "informational", "confidence": "high", "file_path": "app.py",
+        "start_line": 6, "end_line": 6, "evidence": 'return "ready"',
+        "description": "The entry point returns a readiness message.",
+        "impact": "The result can be checked directly.", "recommendation": "Document the entry point.",
+    }
+    testing = {
+        **observation, "category": "testing", "title": "Readiness assertion",
+        "file_path": "check_app.py", "start_line": 8, "end_line": 8,
+        "evidence": 'assert main() == "ready"', "description": "The test checks the readiness message.",
+    }
+    unsupported = {**observation, "title": "Unsupported claim", "evidence": 'return "unsupported"'}
+    first, _, finished = _analysis_turns()
+    model = ScriptedAnalyst(
+        responses=[
+            first,
+            _tool_call("read_file", "invalid", {"path": "app.py", "end_line": 99}),
+            _tool_call("read_file", "app", {"path": "app.py"}),
+            _tool_call("read_file", "check", {"path": "check_app.py"}),
+            finished,
+            AIMessage(content=json.dumps({
+                "summary": "The fixture has a readiness check.",
+                "findings": [observation, testing, unsupported], "limitations": [],
+            })),
+        ],
+        profile={"structured_output": True},
+    )
+    request = AnalysisRequest(repo=fixture)
+    with open_repository_run(request) as run:
+        result = run_analysis(request, run, model=model)
+        markdown = render_report(request, result, run.explorer)
+
+    assert result.status == "completed", result.reason
+    assert [message.name for message in model.tool_history] == [
+        "write_todos", "read_file", "read_file", "read_file", "write_todos",
+    ]
+    assert "beyond the end" in model.tool_history[1].content
+    assert result.plan[0]["status"] == "completed"
+    assert set(result.coverage["files"]) == {"app.py", "check_app.py"}
+    assert "Findings with verified citations: 2. Excluded: 1." in markdown
+    assert 'assert main() == "ready"' in markdown
+    assert "Unsupported claim" not in markdown
+
+
+def test_custom_run_can_complete_with_no_findings(git_repo):
+    """Render zero verified findings with provenance after a completed custom investigation."""
+    model = ScriptedAnalyst(
+        responses=[*_analysis_turns(), AIMessage(content='{"summary":"Reviewed.","findings":[],"limitations":[]}')],
+        profile={"structured_output": True},
+    )
+    request = AnalysisRequest(repo=git_repo, branch="feature", task="Review the message definition.")
+    with open_repository_run(request) as run:
+        result = run_analysis(request, run, model=model)
+        markdown = render_report(request, result, run.explorer)
+        commit = run.explorer.repository.commit
+    assert result.status == "completed", result.reason
+    assert "Mode — custom" in markdown
+    assert "Branch — feature" in markdown
+    assert commit and commit in markdown
+    assert "Findings with verified citations: 0. Excluded: 0." in markdown
+
+
+def test_incomplete_analysis_releases_branch_checkout(git_repo):
+    """Remove a temporary checkout when the agent stops before investigating."""
+    request = AnalysisRequest(repo=git_repo, branch="feature", mode="testing")
+    model = ScriptedAnalyst(responses=[AIMessage(content="Stopped.")])
+    with open_repository_run(request) as run:
+        checkout = run.explorer.repository.root
+        result = run_analysis(request, run, model=model)
+        assert result.status == "incomplete"
+        assert checkout.exists()
+    assert not checkout.exists()

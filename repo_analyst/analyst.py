@@ -18,6 +18,7 @@ from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededErr
 from langchain.agents.structured_output import ProviderStrategy
 from langchain.chat_models import BaseChatModel
 from langchain.messages import SystemMessage
+from langgraph.graph.state import CompiledStateGraph
 
 from .findings import AnalysisDraft
 from .models import create_chat_model
@@ -58,15 +59,14 @@ def _request_message(request: AnalysisRequest) -> str:
     return f"Analysis mode: {request.mode}\nCategories: {scope}\nTask or focus: {task}"
 
 
-def run_analysis(
-    request: AnalysisRequest,
+def build_analyst(
     run: RepositoryRun,
+    model: BaseChatModel,
     *,
-    model: BaseChatModel | None = None,
     model_call_limit: int = 50,
     tool_call_limit: int = 100,
-) -> AnalysisResult:
-    """Investigate an open checkout and retain progress when the agent stops early."""
+) -> CompiledStateGraph:
+    """Build the analyst graph for an open checkout without invoking the model."""
     if model_call_limit < 1 or tool_call_limit < 1:
         raise ValueError("Model and tool call limits must be positive.")
 
@@ -94,8 +94,8 @@ def run_analysis(
             return handler(model_request.override(response_format=None))
         return handler(model_request)
 
-    agent = create_agent(
-        model=create_chat_model(request.model, model=model),
+    return create_agent(
+        model=model,
         tools=run.tools,
         system_prompt=_ANALYST_PROMPT,
         response_format=ProviderStrategy(AnalysisDraft),
@@ -105,6 +105,23 @@ def run_analysis(
             ToolCallLimitMiddleware(run_limit=tool_call_limit, exit_behavior="error"),
             require_investigation,
         ],
+    )
+
+
+def run_analysis(
+    request: AnalysisRequest,
+    run: RepositoryRun,
+    *,
+    model: BaseChatModel | None = None,
+    model_call_limit: int = 50,
+    tool_call_limit: int = 100,
+) -> AnalysisResult:
+    """Investigate an open checkout and retain progress when the agent stops early."""
+    agent = build_analyst(
+        run,
+        create_chat_model(request.model, model=model),
+        model_call_limit=model_call_limit,
+        tool_call_limit=tool_call_limit,
     )
     state = {}
     reason = None

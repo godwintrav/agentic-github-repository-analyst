@@ -63,8 +63,8 @@ def run_analysis(
     run: RepositoryRun,
     *,
     model: BaseChatModel | None = None,
-    model_call_limit: int = 24,
-    tool_call_limit: int = 60,
+    model_call_limit: int = 50,
+    tool_call_limit: int = 100,
 ) -> AnalysisResult:
     """Investigate an open checkout and retain progress when the agent stops early."""
     if model_call_limit < 1 or tool_call_limit < 1:

@@ -1,12 +1,13 @@
 """Provider configuration and chat model construction for analysis runs."""
 
-import os
 from typing import Annotated, Literal
 
 from langchain.chat_models import BaseChatModel
 from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, StringConstraints
+
+from .settings import get_settings
 
 
 class ModelConfig(BaseModel):
@@ -26,7 +27,8 @@ def create_chat_model(
     if config is None:
         raise ValueError("Choose a provider and model name, or supply a chat model.")
     if config.provider == "openai":
-        if not os.environ.get("OPENAI_API_KEY", "").strip():
-            raise ValueError("Set OPENAI_API_KEY to use the OpenAI provider.")
-        return ChatOpenAI(model=config.name, timeout=config.timeout)
+        api_key = get_settings().openai_api_key
+        if api_key is None or not api_key.get_secret_value().strip():
+            raise ValueError("Set OPENAI_API_KEY in .env or the environment to use the OpenAI provider.")
+        return ChatOpenAI(model=config.name, timeout=config.timeout, api_key=api_key)
     return ChatOllama(model=config.name, client_kwargs={"timeout": config.timeout})

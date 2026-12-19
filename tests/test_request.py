@@ -4,6 +4,7 @@ from pydantic import ValidationError
 
 from repo_analyst.models import ModelConfig, create_chat_model
 from repo_analyst.request import AnalysisRequest
+from repo_analyst.settings import get_settings
 
 
 def test_default_scope_and_task_only_requests(tmp_path):
@@ -35,14 +36,22 @@ def test_custom_requires_task(task):
         AnalysisRequest(repo="example", mode="custom", task=task)
 
 
-def test_openai_factory_reads_environment(monkeypatch):
-    """Require the API key from the environment and construct the client offline."""
+def test_openai_factory_reads_settings(monkeypatch, tmp_path, request):
+    """Check missing, dotenv, and environment keys without making an API request."""
+    monkeypatch.chdir(tmp_path)
+    get_settings.cache_clear()
+    request.addfinalizer(get_settings.cache_clear)
     config = ModelConfig(provider="openai", name="test-model", timeout=15)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="OPENAI_API_KEY"):
         create_chat_model(config)
+    (tmp_path / ".env").write_text("OPENAI_API_KEY=dotenv-test-key\nOTHER_SETTING=ignored\n")
+    get_settings.cache_clear()
+    assert create_chat_model(config).openai_api_key.get_secret_value() == "dotenv-test-key"
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    get_settings.cache_clear()
     model = create_chat_model(config)
+    assert model.openai_api_key.get_secret_value() == "test-key"
     assert model.model_name == "test-model"
     assert model.request_timeout == 15
 

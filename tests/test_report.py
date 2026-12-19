@@ -1,5 +1,6 @@
 import json
 
+import pytest
 import typer
 from typer.testing import CliRunner
 
@@ -43,19 +44,25 @@ def test_validate_citations_and_render_report(tmp_path):
     assert "completed — Read the app" in markdown
 
 
-def test_cli_writes_incomplete_report_outside_checkout(tmp_path, monkeypatch):
-    """Keep reports outside the target and return a distinct incomplete status."""
+@pytest.mark.parametrize(
+    ("agent_args", "variant", "builder"),
+    [([], "baseline", cli.build_analyst), (["--agent", "deep"], "deep", cli.build_deep_analyst)],
+)
+def test_cli_writes_incomplete_report_outside_checkout(tmp_path, monkeypatch, agent_args, variant, builder):
+    """Route both CLI variants and label partial reports saved outside the target."""
     repo = tmp_path / "repo"
     repo.mkdir()
     app = typer.Typer()
     app.command()(cli.analyze)
 
-    def stop_early(request, run):
+    def stop_early(request, run, *, agent_builder):
         """Return the partial result that a bounded agent run would produce."""
+        assert agent_builder is builder
+        assert request.mode == "architecture"
         return AnalysisResult("incomplete", "Model call limit.", None, [], run.coverage())
 
     monkeypatch.setattr(cli, "run_analysis", stop_early)
-    args = ["--repo", str(repo), "--provider", "ollama", "--model", "test"]
+    args = ["--repo", str(repo), "--provider", "ollama", "--model", "test", "--mode", "architecture", *agent_args]
     inside = repo / "report.md"
     assert CliRunner().invoke(app, [*args, "--output", str(inside)]).exit_code == 2
     assert not inside.exists()
@@ -63,4 +70,5 @@ def test_cli_writes_incomplete_report_outside_checkout(tmp_path, monkeypatch):
     result = CliRunner().invoke(app, [*args, "--output", str(output)])
     assert result.exit_code == 1
     assert "Status — incomplete" in output.read_text()
+    assert f"Agent — {variant}" in output.read_text()
     assert "Findings with verified citations: 0" in output.read_text()

@@ -82,7 +82,13 @@ def _finding_lines(finding: Finding) -> list[str]:
     ]
 
 
-def render_report(request: AnalysisRequest, result: AnalysisResult, explorer: RepositoryExplorer) -> str:
+def render_report(
+    request: AnalysisRequest,
+    result: AnalysisResult,
+    explorer: RepositoryExplorer,
+    *,
+    agent_name: str | None = None,
+) -> str:
     """Validate the draft against the open checkout and render the analysis report."""
     repo = explorer.repository
     draft = result.draft
@@ -98,6 +104,8 @@ def render_report(request: AnalysisRequest, result: AnalysisResult, explorer: Re
         f"- Task — {_text(request.task or 'Default for the selected mode')}",
         f"- Status — {result.status}",
     ]
+    if agent_name is not None:
+        lines.append(f"- Agent — {_text(agent_name)}")
     if result.reason:
         lines.append(f"- Reason — {_text(result.reason)}")
     if draft and draft.summary and not rejected:

@@ -44,7 +44,7 @@ def _analysis_turns(reader="read_file"):
     [(build_analyst, "read_file"), (build_deep_analyst, "read_repository_file")],
 )
 def test_agent_returns_plan_and_structured_draft(git_repo, builder, reader):
-    """Exercise the real agent graph with todo updates, source coverage, and a typed finding."""
+    """Exercise both agent graphs through planning, source coverage, and a verified report."""
     response = AIMessage(content="""{
         "summary": "The entry module sets a message.",
         "findings": [{
@@ -60,11 +60,14 @@ def test_agent_returns_plan_and_structured_draft(git_repo, builder, reader):
 
     with open_repository_run(request) as run:
         result = run_analysis(request, run, model=model, agent_builder=builder)
+        markdown = render_report(request, result, run.explorer)
 
     assert result.status == "completed", result.reason
     assert result.draft.findings[0].evidence == "message = 'main'"
     assert result.plan == [{"content": "Read source", "status": "completed"}]
     assert result.coverage["files"]["source.py"]["lines_by_tool"] == {"read_file": [1]}
+    assert "Findings with verified citations: 1. Excluded: 0." in markdown
+    assert "message = 'main'" in markdown
 
 
 def test_agent_rejects_draft_without_investigation(git_repo):
@@ -134,19 +137,29 @@ def test_deep_agent_keeps_scratch_separate_from_repository(tmp_path):
     ("limits", "reason"),
     [({"model_call_limit": 2}, "model"), ({"tool_call_limit": 2}, "tool")],
 )
-def test_agent_keeps_progress_on_budget_exhaustion(git_repo, limits, reason):
+@pytest.mark.parametrize(
+    ("builder", "reader"),
+    [(build_analyst, "read_file"), (build_deep_analyst, "read_repository_file")],
+)
+def test_agent_keeps_progress_on_budget_exhaustion(git_repo, limits, reason, builder, reader):
     """Keep the latest completed tool outputs and pending plan after a call-limit stop."""
-    model = ScriptedAnalyst(responses=list(_analysis_turns()))
+    model = ScriptedAnalyst(responses=list(_analysis_turns(reader)))
     request = AnalysisRequest(repo=git_repo, task="Read the entry point.")
 
     with open_repository_run(request) as run:
-        result = run_analysis(request, run, model=model, **limits)
+        result = run_analysis(request, run, model=model, agent_builder=builder, **limits)
+        markdown = render_report(request, result, run.explorer)
+        commit = run.explorer.repository.commit
 
     assert result.status == "incomplete"
     assert reason in result.reason.lower()
     assert result.draft is None
     assert result.plan == [{"content": "Read source", "status": "in_progress"}]
     assert result.coverage["file_count"] == 1
+    assert "Status — incomplete" in markdown
+    assert "Branch — main" in markdown
+    assert commit and commit in markdown
+    assert "Read source" in markdown
 
 
 def test_full_analysis_renders_only_supported_fixture_findings():

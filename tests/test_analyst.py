@@ -82,6 +82,54 @@ def test_agent_rejects_draft_without_investigation(git_repo):
     assert result.coverage["file_count"] == 0
 
 
+def test_deep_agent_keeps_scratch_separate_from_repository(tmp_path):
+    """Verify the solo tool set, scratch isolation, and the source-coverage requirement."""
+    source = tmp_path / "source.py"
+    original = "message = 'repository source'\n"
+    source.write_text(original, encoding="utf-8")
+    request = AnalysisRequest(repo=tmp_path, mode="architecture")
+    first, _, finished = _analysis_turns()
+    draft = AIMessage(content='{"summary":"Scratch notes only.","findings":[],"limitations":[]}')
+    model = ScriptedAnalyst(
+        responses=[
+            first,
+            _tool_call("write_file", "write", {"file_path": "/source.py", "content": "scratch note"}),
+            _tool_call("read_file", "scratch", {"file_path": "/source.py"}),
+            finished,
+            draft,
+        ],
+        profile={"structured_output": True},
+    )
+    with open_repository_run(request) as run:
+        agent = build_deep_analyst(run, model)
+        compiled_tools = agent.get_graph().nodes["tools"].metadata["__tools"]
+        expected_tools = (set(tool.name for tool in run.tools) - {"read_file"}) | {
+            "read_repository_file", "read_file", "write_file", "write_todos",
+        }
+        assert len(compiled_tools) == len(expected_tools)
+        assert set(compiled_tools) == expected_tools
+
+        result = run_analysis(request, run, model=model, agent_builder=build_deep_analyst)
+
+    assert "scratch note" in model.tool_history[2].content
+    assert result.status == "incomplete"
+    assert result.reason == "The agent stopped before inspecting repository source."
+    assert result.coverage["file_count"] == 0
+    assert result.draft is None
+    assert source.read_text(encoding="utf-8") == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["source.py"]
+
+    second_model = ScriptedAnalyst(
+        responses=[first, _tool_call("read_file", "scratch", {"file_path": "/source.py"}), draft],
+    )
+    with open_repository_run(request) as run:
+        run_analysis(request, run, model=second_model, agent_builder=build_deep_analyst)
+
+    missing_note = second_model.tool_history[1].content
+    assert "not found" in missing_note.lower()
+    assert "scratch note" not in missing_note
+
+
 @pytest.mark.parametrize(
     ("limits", "reason"),
     [({"model_call_limit": 2}, "model"), ({"tool_call_limit": 2}, "tool")],

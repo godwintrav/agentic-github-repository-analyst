@@ -47,10 +47,14 @@ def build_deep_analyst(
         tools=tools,
         system_prompt=(
             _ANALYST_PROMPT.replace("Use read_file", "Use read_repository_file")
-            + "\nUse read_repository_file for repository source. The read_file tool reads in-memory files."
+            + "\nUse read_repository_file for repository source and citations. "
+            "Use write_file and read_file for temporary notes in the in-memory workspace."
         ),
         response_format=ProviderStrategy(AnalysisDraft),
-        middleware=[FilesystemMiddleware(backend=backend, tools=["read_file"]), *middleware],
+        middleware=[
+            FilesystemMiddleware(backend=backend, tools=["read_file", "write_file"]),
+            *middleware,
+        ],
         subagents=[],
         backend=backend,
     )

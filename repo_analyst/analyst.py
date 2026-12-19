@@ -6,6 +6,7 @@ from typing import Literal
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
+    AgentMiddleware,
     ModelCallLimitMiddleware,
     ModelRequest,
     ModelResponse,
@@ -59,14 +60,13 @@ def _request_message(request: AnalysisRequest) -> str:
     return f"Analysis mode: {request.mode}\nCategories: {scope}\nTask or focus: {task}"
 
 
-def build_analyst(
+def _analysis_middleware(
     run: RepositoryRun,
-    model: BaseChatModel,
     *,
-    model_call_limit: int = 50,
-    tool_call_limit: int = 100,
-) -> CompiledStateGraph:
-    """Build the analyst graph for an open checkout without invoking the model."""
+    model_call_limit: int,
+    tool_call_limit: int,
+) -> list[AgentMiddleware]:
+    """Create the shared planning, investigation, and call-limit middleware."""
     if model_call_limit < 1 or tool_call_limit < 1:
         raise ValueError("Model and tool call limits must be positive.")
 
@@ -94,17 +94,30 @@ def build_analyst(
             return handler(model_request.override(response_format=None))
         return handler(model_request)
 
+    return [
+        TodoListMiddleware(),
+        ModelCallLimitMiddleware(run_limit=model_call_limit, exit_behavior="error"),
+        ToolCallLimitMiddleware(run_limit=tool_call_limit, exit_behavior="error"),
+        require_investigation,
+    ]
+
+
+def build_analyst(
+    run: RepositoryRun,
+    model: BaseChatModel,
+    *,
+    model_call_limit: int = 50,
+    tool_call_limit: int = 100,
+) -> CompiledStateGraph:
+    """Build the baseline analyst graph for an open checkout."""
     return create_agent(
         model=model,
         tools=run.tools,
         system_prompt=_ANALYST_PROMPT,
         response_format=ProviderStrategy(AnalysisDraft),
-        middleware=[
-            TodoListMiddleware(),
-            ModelCallLimitMiddleware(run_limit=model_call_limit, exit_behavior="error"),
-            ToolCallLimitMiddleware(run_limit=tool_call_limit, exit_behavior="error"),
-            require_investigation,
-        ],
+        middleware=_analysis_middleware(
+            run, model_call_limit=model_call_limit, tool_call_limit=tool_call_limit,
+        ),
     )
 
 
@@ -115,9 +128,10 @@ def run_analysis(
     model: BaseChatModel | None = None,
     model_call_limit: int = 50,
     tool_call_limit: int = 100,
+    agent_builder: Callable[..., CompiledStateGraph] = build_analyst,
 ) -> AnalysisResult:
-    """Investigate an open checkout and retain progress when the agent stops early."""
-    agent = build_analyst(
+    """Run either analyst builder with the same request, progress, and result handling."""
+    agent = agent_builder(
         run,
         create_chat_model(request.model, model=model),
         model_call_limit=model_call_limit,

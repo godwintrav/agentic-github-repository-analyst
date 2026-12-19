@@ -5,7 +5,8 @@ import pytest
 from langchain.messages import AIMessage, ToolMessage
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 
-from repo_analyst.analyst import run_analysis
+from repo_analyst.analyst import build_analyst, run_analysis
+from repo_analyst.deep_analyst import build_deep_analyst
 from repo_analyst.report import render_report
 from repo_analyst.repository_tools import open_repository_run
 from repo_analyst.request import AnalysisRequest
@@ -31,14 +32,18 @@ def _tool_call(name, call_id, args):
     return AIMessage(content="", tool_calls=[{"name": name, "id": call_id, "args": args}])
 
 
-def _analysis_turns():
+def _analysis_turns(reader="read_file"):
     """Yield a plan, source read, and plan completion for the fixture."""
     yield _tool_call("write_todos", "plan", {"todos": [{"content": "Read source", "status": "in_progress"}]})
-    yield _tool_call("read_file", "read", {"path": "source.py"})
+    yield _tool_call(reader, "read", {"path": "source.py"})
     yield _tool_call("write_todos", "done", {"todos": [{"content": "Read source", "status": "completed"}]})
 
 
-def test_agent_returns_plan_and_structured_draft(git_repo):
+@pytest.mark.parametrize(
+    ("builder", "reader"),
+    [(build_analyst, "read_file"), (build_deep_analyst, "read_repository_file")],
+)
+def test_agent_returns_plan_and_structured_draft(git_repo, builder, reader):
     """Exercise the real agent graph with todo updates, source coverage, and a typed finding."""
     response = AIMessage(content="""{
         "summary": "The entry module sets a message.",
@@ -50,11 +55,11 @@ def test_agent_returns_plan_and_structured_draft(git_repo):
         }],
         "limitations": []
     }""")
-    model = ScriptedAnalyst(responses=[*_analysis_turns(), response], profile={"structured_output": True})
+    model = ScriptedAnalyst(responses=[*_analysis_turns(reader), response], profile={"structured_output": True})
     request = AnalysisRequest(repo=git_repo, mode="architecture")
 
     with open_repository_run(request) as run:
-        result = run_analysis(request, run, model=model)
+        result = run_analysis(request, run, model=model, agent_builder=builder)
 
     assert result.status == "completed", result.reason
     assert result.draft.findings[0].evidence == "message = 'main'"

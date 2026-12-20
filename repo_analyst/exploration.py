@@ -124,6 +124,11 @@ class RepositoryExplorer:
     @contextmanager
     def _open_file(self, path: str) -> Iterator[tuple[BinaryIO, os.stat_result]]:
         """Open an indexed regular file without following symlinks and close it on exit."""
+        if path == "." or path in self._directory_set:
+            raise ExplorationError(
+                f"{path!r} is a directory. Use list_files or get_directory_tree, "
+                "or search_code with the directory argument, then read a file path."
+            )
         parts = _path_parts(path)
         if path not in self._file_set:
             raise ExplorationError(f"File is outside the source index: {path!r}")
@@ -211,18 +216,21 @@ class RepositoryExplorer:
             "truncated": len(entries) > limit,
         }
 
-    def read_file(self, path: str, start_line: int = 1, end_line: int | None = None) -> dict:
-        """Read one-based, inclusive source lines, with at most 200 lines per call."""
-        if start_line < 1 or (
-            end_line is not None and not start_line <= end_line < start_line + _MAX_READ_LINES
-        ):
+    def read_file(
+        self, path: str, start_line: int = 1, end_line: int | None = None, *, clamp_end: bool = False
+    ) -> dict:
+        """Read an inclusive range, optionally clipping it to one page and the file's end."""
+        if start_line < 1 or (end_line is not None and end_line < start_line):
+            raise ExplorationError("Use an inclusive range with 1 <= start_line <= end_line.")
+        last_allowed = start_line + _MAX_READ_LINES - 1
+        if not clamp_end and end_line is not None and end_line > last_allowed:
             raise ExplorationError(f"Use a valid inclusive range of up to {_MAX_READ_LINES} lines.")
         lines = self._text(path)
-        end = min(len(lines), end_line if end_line is not None else start_line + 119)
+        end = min(len(lines), last_allowed, end_line if end_line is not None else start_line + 119)
         if (start_line > max(1, len(lines))) or (
-            end_line is not None and end_line > len(lines)
+            not clamp_end and end_line is not None and end_line > len(lines)
         ):
-            raise ExplorationError(f"Line range is beyond the end of {path!r}.")
+            raise ExplorationError(f"Line range is beyond the end of {path!r} (total lines: {len(lines)}).")
         return {
             "path": path,
             "total_lines": len(lines),

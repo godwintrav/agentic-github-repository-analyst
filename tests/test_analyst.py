@@ -1,13 +1,18 @@
 import json
 from pathlib import Path
+import shutil
 
 import pytest
+import typer
+from typer.testing import CliRunner
 from deepagents import create_deep_agent
 from langchain.messages import AIMessage, ToolMessage
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 
+from repo_analyst import __main__ as cli
 from repo_analyst.analyst import build_analyst, run_analysis
 from repo_analyst.deep_analyst import build_deep_analyst
+from repo_analyst.multi_analyst import run_multi_analysis
 from repo_analyst.report import render_report
 from repo_analyst.repository_tools import open_repository_run
 from repo_analyst.request import AnalysisRequest
@@ -18,9 +23,11 @@ class ScriptedAnalyst(FakeMessagesListChatModel):
     """Provide deterministic LangChain chat messages without a provider."""
 
     tool_history: tuple[ToolMessage, ...] = ()
+    tool_choices: tuple[object, ...] = ()
 
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
         """Accept LangChain's tool and response-schema bindings for scripted messages."""
+        self.tool_choices += (tool_choice,)
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -81,8 +88,10 @@ def test_deep_agents_task_returns_cited_architecture_draft(git_repo):
         "impact": "The module owns this value.", "recommendation": "Document the module responsibility.",
     }
     diagram = {
-        "mermaid": "flowchart TD\n    Source --> Message",
-        "citations": [{**citation, "element": "Source --> Message"}],
+        "nodes": [{"id": "Source", "label": "Source"}, {"id": "Message", "label": "Message"}],
+        "edges": [{"source": "Source", "target": "Message", "label": None}],
+        "citations": [{k: v for k, v in citation.items() if k != "evidence"} | {"element": "Source --> Message"}],
+        "sequence": [],
     }
     model = ScriptedAnalyst(
         responses=[
@@ -117,6 +126,207 @@ def test_deep_agents_task_returns_cited_architecture_draft(git_repo):
     received = ArchitectureDraft.model_validate_json(task_result.content)
     assert received.findings[0].model_dump() == finding
     assert received.diagram.model_dump() == diagram
+
+
+@pytest.mark.parametrize(
+    ("mode", "names"),
+    [
+        ("full", ("architecture", "security", "code-quality", "project-quality")),
+        ("architecture", ("architecture",)),
+        ("security", ("security",)),
+        ("quality", ("code-quality",)),
+        ("testing", ("project-quality",)),
+        ("custom", ("project-quality", "architecture")),
+    ],
+)
+def test_multi_agent_routes_by_mode(git_repo, mode, names):
+    """Exercise real delegated calls and record successful specialist drafts by mode."""
+    first, _, finished = _analysis_turns()
+    response = {"summary": "Source reviewed.", "findings": [], "limitations": []}
+    turns = [first]
+    for name in names:
+        child = {**response, "diagram": None} if name == "architecture" else response
+        turns.extend([
+            _tool_call("task", name, {"subagent_type": name, "description": "Read the fixture."}),
+            _tool_call("read_repository_file", f"read-{name}", {"path": "source.py"}),
+            AIMessage(content=json.dumps(child)),
+        ])
+    turns.extend([finished, AIMessage(content=json.dumps(response))])
+    model = ScriptedAnalyst(responses=turns, profile={"structured_output": True})
+    request = AnalysisRequest(repo=git_repo, mode=mode, task="Review the fixture.")
+    with open_repository_run(request) as run:
+        result = run_multi_analysis(request, run, model=model)
+    assert result.status == "completed", result.reason
+    assert tuple(outcome.specialist for outcome in result.delegations) == names
+    assert all(outcome.draft is not None for outcome in result.delegations)
+    assert result.coverage["file_count"] == 1
+    if mode == "custom":
+        assert "task" not in model.tool_choices
+        assert "write_todos" not in model.tool_choices
+    else:
+        assert "task" in model.tool_choices
+        assert "write_todos" in model.tool_choices
+
+
+def test_multi_agent_retains_progress_after_specialist_limit(git_repo):
+    """Preserve partial results and remove the checkout after a specialist exceeds its budget."""
+    first, _, finished = _analysis_turns()
+    response = {"summary": "Source reviewed.", "findings": [], "limitations": []}
+    model = ScriptedAnalyst(
+        responses=[
+            first,
+            _tool_call("task", "arch", {"subagent_type": "architecture", "description": "Read the fixture."}),
+            _tool_call("read_repository_file", "read-arch", {"path": "source.py"}),
+            AIMessage(content=json.dumps({**response, "diagram": None})),
+            _tool_call("task", "sec", {"subagent_type": "security", "description": "Read the fixture."}),
+            _tool_call("read_repository_file", "read-sec", {"path": "source.py"}),
+            _tool_call("read_repository_file", "reread-sec", {"path": "source.py"}),
+            finished,
+            AIMessage(content="Stopped."),
+        ],
+        profile={"structured_output": True},
+    )
+    request = AnalysisRequest(repo=git_repo, branch="feature")
+    with open_repository_run(request) as run:
+        checkout = run.explorer.repository.root
+        result = run_multi_analysis(
+            request, run, model=model, specialist_model_call_limit=2,
+        )
+    assert not checkout.exists()
+    assert result.status == "incomplete"
+    assert "code-quality, project-quality, security" in result.reason
+    assert result.delegations[0].draft is not None
+    assert "ModelCallLimitExceededError" in result.delegations[1].error
+    assert result.plan and result.coverage["file_count"] == 1
+
+
+def test_delegated_cli_saves_cited_architecture_artifacts(tmp_path, monkeypatch):
+    """Run the real coordinator and save a verified report, Mermaid source, and local image."""
+    fixture = Path(__file__).parent / "fixtures" / "delegated_repository"
+    original = {path.name: path.read_bytes() for path in fixture.iterdir() if path.is_file()}
+    call = {"file_path": "app.py", "start_line": 8, "end_line": 8, "evidence": "return readiness()"}
+    finding = {
+        **call, "category": "architecture", "title": "Entry point calls the readiness service",
+        "severity": "informational", "confidence": "high",
+        "description": "app.py delegates to service.readiness().",
+        "impact": "The entry point and readiness logic are separate.",
+        "recommendation": "Keep the service contract explicit.",
+    }
+    mermaid = (
+        'flowchart LR\n    node_1["Entry point"]\n    node_2["Readiness service"]\n'
+        '    node_1 --> node_2'
+    )
+    draft = {"summary": "app.py calls the readiness service in service.py.", "findings": [finding], "limitations": []}
+    first, _, finished = _analysis_turns()
+    model = ScriptedAnalyst(
+        responses=[
+            first,
+            _tool_call("task", "architecture", {"subagent_type": "architecture", "description": "Trace the call."}),
+            _tool_call("read_repository_file", "entry", {"path": "app.py"}),
+            _tool_call("read_repository_file", "service", {"path": "service.py"}),
+            AIMessage(content=json.dumps({**draft, "diagram": {
+                "nodes": [{"id": "App", "label": "Entry point"}, {"id": "Service", "label": "Readiness service"}],
+                "edges": [{"source": "App", "target": "Service", "label": None}],
+                "sequence": [
+                    {
+                        "source": "App", "target": "Service", "label": "Call readiness()", "is_return": False,
+                        "file_path": "app.py", "start_line": 8, "end_line": 8,
+                    },
+                    {
+                        "source": "Service", "target": "App", "label": "Return ready", "is_return": True,
+                        "file_path": "service.py", "start_line": 6, "end_line": 6,
+                    },
+                ],
+                "citations": [
+                {"file_path": "app.py", "start_line": 8, "end_line": 8, "element": "App"},
+                {"file_path": "service.py", "start_line": 4, "end_line": 4, "element": "Service"},
+                {"file_path": "app.py", "start_line": 8, "end_line": 8, "element": "App --> Service"},
+            ]}})),
+            finished,
+            AIMessage(content=json.dumps({
+                **draft, "findings": [finding, {**finding, "title": "Unsupported path", "evidence": "return False"}],
+            })),
+        ],
+        profile={"structured_output": True},
+    )
+
+    def run_scripted(request, run):
+        """Inject the scripted model into the normal multi-agent CLI route."""
+        return run_multi_analysis(request, run, model=model)
+
+    monkeypatch.setattr(cli, "run_multi_analysis", run_scripted)
+    app = typer.Typer()
+    app.command()(cli.analyze)
+    output = tmp_path / "report.md"
+    result = CliRunner().invoke(app, [
+        "--repo", str(fixture), "--mode", "architecture", "--agent", "multi",
+        "--provider", "openai", "--model", "test", "--output", str(output),
+    ])
+    assert result.exit_code == 0, result.output
+    markdown = output.read_text()
+    assert "Findings with verified citations: 1. Excluded: 1." in markdown
+    assert "Entry point calls the readiness service" in markdown
+    assert "Unsupported path" not in markdown
+    assert "app.py calls the readiness service in service.py." in markdown
+    assert chr(96) * 3 + "mermaid\n" + mermaid in markdown
+    assert output.with_suffix(".architecture.mmd").read_text().startswith(mermaid + "\n")
+    assert "classDef component" in markdown
+    sequence = output.with_suffix(".sequence.mmd").read_text()
+    assert sequence.startswith("sequenceDiagram\n")
+    assert "participant_1->>participant_2: Call readiness()" in sequence
+    assert "participant_2-->>participant_1: Return ready" in sequence
+    assert sequence in markdown
+    if shutil.which("dot"):
+        assert output.with_suffix(".architecture.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        assert output.with_suffix(".sequence.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert {path.name: path.read_bytes() for path in fixture.iterdir() if path.is_file()} == original
+
+
+def test_multi_agent_stops_retrying_an_exhausted_specialist(git_repo):
+    """Cap repeated specialist budget failures and preserve the partial report."""
+    first, _, finished = _analysis_turns()
+    turns = [first]
+    for attempt in (1, 2):
+        turns.extend([
+            _tool_call("task", f"attempt-{attempt}", {"subagent_type": "architecture", "description": "Read source."}),
+            _tool_call("read_repository_file", f"read-{attempt}", {"path": "source.py"}),
+            _tool_call("read_repository_file", f"over-limit-{attempt}", {"path": "source.py"}),
+        ])
+    turns.extend([
+        _tool_call("task", "blocked", {"subagent_type": "architecture", "description": "Try again."}),
+        finished,
+        AIMessage(content='{"summary":"Partial review.","findings":[],"limitations":["Architecture incomplete."]}'),
+    ])
+    model = ScriptedAnalyst(responses=turns, profile={"structured_output": True})
+    request = AnalysisRequest(repo=git_repo, mode="architecture")
+    with open_repository_run(request) as run:
+        result = run_multi_analysis(request, run, model=model, specialist_tool_call_limit=1)
+
+    assert result.status == "incomplete"
+    assert "Attempt limit reached for: architecture" in result.reason
+    assert len(result.delegations) == 2
+    assert all("ToolCallLimitExceededError" in item.error for item in result.delegations)
+    assert any("reached its attempt limit" in message.content for message in model.tool_history)
+    assert result.coverage["file_count"] == 1
+    assert result.draft is not None
+
+
+def test_targeted_multi_agent_rejects_another_specialist(git_repo):
+    """Keep a targeted run incomplete when the model tries to delegate outside its mode."""
+    first, _, _ = _analysis_turns()
+    model = ScriptedAnalyst(responses=[
+        first,
+        _tool_call("task", "wrong", {"subagent_type": "security", "description": "Read the fixture."}),
+        AIMessage(content="Stopped."),
+    ])
+    request = AnalysisRequest(repo=git_repo, mode="architecture")
+    with open_repository_run(request) as run:
+        result = run_multi_analysis(request, run, model=model)
+
+    assert "Choose an available specialist." in model.tool_history[-1].content
+    assert not result.delegations
+    assert result.status == "incomplete"
+    assert "specialists: architecture" in result.reason
 
 
 def test_agent_rejects_draft_without_investigation(git_repo):
@@ -231,7 +441,7 @@ def test_full_analysis_renders_only_supported_fixture_findings():
     model = ScriptedAnalyst(
         responses=[
             first,
-            _tool_call("read_file", "invalid", {"path": "app.py", "end_line": 99}),
+            _tool_call("read_file", "invalid", {"path": "app.py", "start_line": 99}),
             _tool_call("read_file", "app", {"path": "app.py"}),
             _tool_call("read_file", "check", {"path": "check_app.py"}),
             finished,

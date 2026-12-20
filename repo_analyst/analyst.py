@@ -21,7 +21,7 @@ from langchain.chat_models import BaseChatModel
 from langchain.messages import SystemMessage
 from langgraph.graph.state import CompiledStateGraph
 
-from .findings import AnalysisDraft
+from .findings import AnalysisDraft, DelegationResult
 from .models import create_chat_model
 from .redaction import redact_source
 from .repository_tools import RepositoryRun
@@ -51,6 +51,7 @@ class AnalysisResult:
     draft: AnalysisDraft | None
     plan: list[dict[str, str]]
     coverage: dict
+    delegations: tuple[DelegationResult, ...] = ()
 
 
 def _request_message(request: AnalysisRequest) -> str:
@@ -65,6 +66,8 @@ def _analysis_middleware(
     *,
     model_call_limit: int,
     tool_call_limit: int,
+    incomplete_delegation: Callable[[], str | None] | None = None,
+    require_delegation: bool = False,
 ) -> list[AgentMiddleware]:
     """Create the shared planning, investigation, and call-limit middleware."""
     if model_call_limit < 1 or tool_call_limit < 1:
@@ -90,7 +93,25 @@ def _analysis_middleware(
                 response_format=None,
                 system_message=SystemMessage(content=f"{prompt.content if prompt else ''}{guidance}"),
             ))
-        if not run.coverage()["file_count"] or any(item["status"] != "completed" for item in plan):
+        if incomplete_delegation is not None and (remaining := incomplete_delegation()):
+            prompt = model_request.system_message
+            return handler(model_request.override(
+                response_format=None,
+                tool_choice="task" if require_delegation else model_request.tool_choice,
+                system_message=SystemMessage(content=f"{prompt.content if prompt else ''}\n{remaining}"),
+            ))
+        unfinished = any(item["status"] != "completed" for item in plan)
+        if require_delegation and unfinished and run.coverage()["file_count"]:
+            prompt = model_request.system_message
+            return handler(model_request.override(
+                response_format=None,
+                tool_choice="write_todos",
+                system_message=SystemMessage(content=(
+                    f"{prompt.content if prompt else ''}\nThe required specialist attempts have finished. "
+                    "Update the plan to reflect completed work and document gaps in the draft."
+                )),
+            ))
+        if not run.coverage()["file_count"] or unfinished:
             return handler(model_request.override(response_format=None))
         return handler(model_request)
 
@@ -106,8 +127,8 @@ def build_analyst(
     run: RepositoryRun,
     model: BaseChatModel,
     *,
-    model_call_limit: int = 50,
-    tool_call_limit: int = 100,
+    model_call_limit: int = 250,
+    tool_call_limit: int = 500,
 ) -> CompiledStateGraph:
     """Build the baseline analyst graph for an open checkout."""
     return create_agent(
@@ -126,8 +147,8 @@ def run_analysis(
     run: RepositoryRun,
     *,
     model: BaseChatModel | None = None,
-    model_call_limit: int = 50,
-    tool_call_limit: int = 100,
+    model_call_limit: int = 250,
+    tool_call_limit: int = 500,
     agent_builder: Callable[..., CompiledStateGraph] = build_analyst,
 ) -> AnalysisResult:
     """Run either analyst builder with the same request, progress, and result handling."""

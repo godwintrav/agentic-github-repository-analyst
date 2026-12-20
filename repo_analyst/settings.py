@@ -11,6 +11,12 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
     openai_api_key: SecretStr | None = None
+    langsmith_tracing: bool = False
+    langsmith_api_key: SecretStr | None = None
+    langsmith_project: str = "repo-analyst"
+    langsmith_endpoint: str | None = None
+    langsmith_hide_inputs: bool = False
+    langsmith_hide_outputs: bool = False
 
 
 @lru_cache

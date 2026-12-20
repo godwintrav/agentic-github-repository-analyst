@@ -73,8 +73,8 @@ class RepositoryRun:
 
         @tool
         def read_file(path: str, start_line: int = 1, end_line: int | None = None) -> dict:
-            """Read inclusive one-based source lines from a relative path. Omit end_line to read a page up to EOF."""
-            result = self._call(explorer.read_file, path, start_line, end_line)
+            """Read up to 200 inclusive source lines. Use next_line to continue a clipped range."""
+            result = self._call(explorer.read_file, path, start_line, end_line, clamp_end=True)
             if "lines" in result:
                 self._record(
                     path, "read_file", {line["number"] for line in result["lines"]}, result["total_lines"]

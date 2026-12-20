@@ -4,11 +4,13 @@ from deepagents import (
     FilesystemMiddleware,
     GeneralPurposeSubagentProfile,
     HarnessProfile,
+    SubAgent,
     create_deep_agent,
     register_harness_profile,
 )
 from deepagents.backends import StateBackend
 from langchain.agents.structured_output import ProviderStrategy
+from langchain.agents.middleware import AgentMiddleware
 from langchain.chat_models import BaseChatModel
 from langgraph.graph.state import CompiledStateGraph
 
@@ -21,13 +23,27 @@ def build_deep_analyst(
     run: RepositoryRun,
     model: BaseChatModel,
     *,
-    model_call_limit: int = 50,
-    tool_call_limit: int = 100,
+    model_call_limit: int = 250,
+    tool_call_limit: int = 500,
 ) -> CompiledStateGraph:
     """Build the solo Deep Agent with the shared prompt, limits, and response schema."""
-    middleware = _analysis_middleware(
-        run, model_call_limit=model_call_limit, tool_call_limit=tool_call_limit,
+    return _build_deep_agent(
+        run, model,
+        middleware=_analysis_middleware(
+            run, model_call_limit=model_call_limit, tool_call_limit=tool_call_limit,
+        ),
     )
+
+
+def _build_deep_agent(
+    run: RepositoryRun,
+    model: BaseChatModel,
+    *,
+    middleware: list[AgentMiddleware],
+    subagents: list[SubAgent] | None = None,
+    guidance: str = "",
+) -> CompiledStateGraph:
+    """Assemble the shared Deep Agent harness and its explicit specialist list."""
     provider = model._get_ls_params().get("ls_provider")
     if not provider:
         raise ValueError("The Deep Agent requires a chat model that reports a provider name.")
@@ -45,12 +61,13 @@ def build_deep_analyst(
             _ANALYST_PROMPT.replace("Use read_file", "Use read_repository_file")
             + "\nUse read_repository_file for repository source and citations. "
             "Use write_file and read_file for temporary notes in the in-memory workspace."
+            + guidance
         ),
         response_format=ProviderStrategy(AnalysisDraft),
         middleware=[
             FilesystemMiddleware(backend=backend, tools=["read_file", "write_file"]),
             *middleware,
         ],
-        subagents=[],
+        subagents=subagents or [],
         backend=backend,
     )

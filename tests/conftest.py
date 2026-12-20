@@ -3,6 +3,18 @@ import subprocess
 
 import pytest
 
+from repo_analyst.settings import get_settings
+
+
+@pytest.fixture(autouse=True)
+def disable_hosted_tracing(monkeypatch):
+    """Keep tests offline even when the project's .env enables LangSmith."""
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
 
 def git(root: Path, *args: str) -> str:
     """Run Git with a test identity and return its stripped standard output."""

@@ -8,6 +8,7 @@ dependencies = [
     "langchain>=1,<2",
     "langchain-ollama>=1,<2",
     "langchain-openai>=1,<2",
+    "langsmith>=0.17,<1",
     "pydantic>=2,<3",
     "pydantic-settings>=2,<3",
     "typer>=0.16,<1",

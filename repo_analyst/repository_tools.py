@@ -122,6 +122,14 @@ class RepositoryRun:
         ]
 
 
+def deep_repository_tools(run: RepositoryRun) -> list[BaseTool]:
+    """Give the repository reader a distinct name beside the in-memory reader."""
+    return [
+        tool.model_copy(update={"name": "read_repository_file"}) if tool.name == "read_file" else tool
+        for tool in run.tools
+    ]
+
+
 @contextmanager
 def open_repository_run(request: AnalysisRequest) -> Iterator[RepositoryRun]:
     """Keep the checkout open while callers invoke tools and validate cited excerpts."""

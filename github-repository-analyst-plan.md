@@ -86,7 +86,7 @@ Severity: critical, high, medium, low, informational. Confidence: high, medium, 
 Generate a readable technical report and machine-readable findings. Include repository overview, executive summary, architecture, security, code quality, testing/documentation, strengths, prioritized recommendations, coverage of the investigation and limitations. Include only relevant sections for targeted modes. Assessment scores, if used, must follow an explicit rubric rather than arbitrary LLM ratings.
 
 ### 10. Mermaid architecture diagrams
-Generate Mermaid source describing observed components and relationships, grounded in repository evidence. Include the diagram in the Markdown report and save a standalone `.mmd` file when architecture analysis is performed.
+Have the architecture specialist generate Mermaid source describing observed components and relationships, grounded in repository evidence. Include the diagram in Markdown and save a standalone `.mmd` and locally rendered PNG alongside saved architecture reports.
 
 ### 11. Agent metrics and comparative evaluation
 Record model/provider, execution time, token usage when available, tool calls, failed calls, subagents invoked, unique files inspected, findings generated and evidence validity. Compare all three agent implementations on identical repository snapshots and tasks. Use a small fixture repository with known issues to assess finding accuracy and completeness; do not equate more findings with better results.
@@ -197,6 +197,8 @@ Disable subagent delegation for the solo baseline. Keep scratch work in memory a
 ### Milestone 4 — Deep Agent with specialized subagents (3–4 hours)
 Add the four specialists, their prompts, scoped tools and delegation instructions. The coordinator uses the same planning middleware to track specialist investigations and synthesis.
 
+The architecture specialist returns cited Mermaid source. The report pipeline validates it, embeds it in Markdown, and renders a local PNG alongside saved reports.
+
 ```python
 agent = create_deep_agent(
     model=model,
@@ -211,7 +213,7 @@ agent = create_deep_agent(
 )
 ```
 
-**Completion:** Full analysis invokes all four specialists, targeted modes invoke their matching specialist, and the coordinator chooses whom to call in custom mode. Findings retain source evidence.
+**Completion:** Full analysis invokes all four specialists, targeted modes invoke their matching specialist, and the coordinator chooses whom to call in custom mode. Findings retain source evidence and architecture reports include supported diagrams.
 
 ### Milestone 5 — Validation, reporting and evaluation (2–3 hours)
 Finalize structured findings, evidence validation, deduplication, Markdown/JSON/Mermaid outputs, local metrics and comparative evaluation. Run identical tasks on the same fixture repository with all three implementations.

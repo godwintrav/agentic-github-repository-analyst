@@ -14,7 +14,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from .analyst import _ANALYST_PROMPT, _analysis_middleware
 from .findings import AnalysisDraft
-from .repository_tools import RepositoryRun
+from .repository_tools import RepositoryRun, deep_repository_tools
 
 
 def build_deep_analyst(
@@ -37,14 +37,10 @@ def build_deep_analyst(
         profile_key,
         HarnessProfile(general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False)),
     )
-    tools = [
-        tool.model_copy(update={"name": "read_repository_file"}) if tool.name == "read_file" else tool
-        for tool in run.tools
-    ]
     backend = StateBackend()
     return create_deep_agent(
         model=model,
-        tools=tools,
+        tools=deep_repository_tools(run),
         system_prompt=(
             _ANALYST_PROMPT.replace("Use read_file", "Use read_repository_file")
             + "\nUse read_repository_file for repository source and citations. "

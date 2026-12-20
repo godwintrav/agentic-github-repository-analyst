@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+from deepagents import create_deep_agent
 from langchain.messages import AIMessage, ToolMessage
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 
@@ -10,6 +11,7 @@ from repo_analyst.deep_analyst import build_deep_analyst
 from repo_analyst.report import render_report
 from repo_analyst.repository_tools import open_repository_run
 from repo_analyst.request import AnalysisRequest
+from repo_analyst.specialists import ArchitectureDraft, build_specialists
 
 
 class ScriptedAnalyst(FakeMessagesListChatModel):
@@ -68,6 +70,53 @@ def test_agent_returns_plan_and_structured_draft(git_repo, builder, reader):
     assert result.coverage["files"]["source.py"]["lines_by_tool"] == {"read_file": [1]}
     assert "Findings with verified citations: 1. Excluded: 0." in markdown
     assert "message = 'main'" in markdown
+
+
+def test_deep_agents_task_returns_cited_architecture_draft(git_repo):
+    """Verify Deep Agents forwards the specialist's findings and diagram as structured JSON."""
+    citation = {"file_path": "source.py", "start_line": 1, "end_line": 1, "evidence": "message = 'main'"}
+    finding = {
+        **citation, "category": "architecture", "title": "Module message",
+        "severity": "informational", "confidence": "high", "description": "The module defines a message.",
+        "impact": "The module owns this value.", "recommendation": "Document the module responsibility.",
+    }
+    diagram = {
+        "mermaid": "flowchart TD\n    Source --> Message",
+        "citations": [{**citation, "element": "Source --> Message"}],
+    }
+    model = ScriptedAnalyst(
+        responses=[
+            _tool_call("task", "delegate", {"subagent_type": "architecture", "description": "Review source.py."}),
+            _tool_call("read_repository_file", "source", {"path": "source.py"}),
+            AIMessage(content=json.dumps({
+                "summary": "The module defines a message.",
+                "findings": [finding], "limitations": [], "diagram": diagram,
+            })),
+            AIMessage(content="Investigation received."),
+        ],
+        profile={"structured_output": True},
+    )
+    with open_repository_run(AnalysisRequest(repo=git_repo)) as run:
+        specialists = build_specialists(run)
+        assert {mode: spec["name"] for mode, spec in specialists.items()} == {
+            "architecture": "architecture", "security": "security",
+            "quality": "code-quality", "testing": "project-quality",
+        }
+        for spec in specialists.values():
+            assert spec["mode"] == "isolated"
+            assert all(tool.name in {
+                "read_repository_file", "list_files", "get_directory_tree", "get_dependencies",
+                "search_code", "get_file_info",
+            } for tool in spec["tools"])
+        coordinator = create_deep_agent(model=model, subagents=[specialists["architecture"]])
+        state = coordinator.invoke({"messages": [{"role": "user", "content": "Delegate an architecture review."}]})
+        assert run.coverage()["files"]["source.py"]["lines_by_tool"] == {"read_file": [1]}
+
+    task_result = next(message for message in state["messages"] if isinstance(message, ToolMessage))
+    assert task_result.name == "task"
+    received = ArchitectureDraft.model_validate_json(task_result.content)
+    assert received.findings[0].model_dump() == finding
+    assert received.diagram.model_dump() == diagram
 
 
 def test_agent_rejects_draft_without_investigation(git_repo):

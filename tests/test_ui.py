@@ -49,11 +49,11 @@ def _tool_call(name, call_id, arguments):
 class Page:
     """Drive Gradio's event processor with the state and identifier of one page load."""
 
-    def __init__(self, app, session):
+    def __init__(self, app, session, *, headers=None):
         """Create an independent Gradio session for the test page."""
         self.app = app
         self.state = app.state_holder[session]
-        self.request = gr.Request(session_hash=session)
+        self.request = gr.Request(session_hash=session, headers=headers or {})
 
     async def event(self, name, *inputs):
         """Collect output frames from a wired event, including generator updates."""
@@ -445,5 +445,66 @@ def test_gradio_cancels_and_expires_sessions_without_removing_other_downloads(mo
             assert all(not Path(item["path"]).parent.exists() for item in old_files)
             assert all(client.get(item["url"]).status_code == 403 for item in old_files)
             assert all(client.get(item["url"]).status_code == 200 for item in active_files)
+
+    asyncio.run(scenario())
+
+
+def test_public_ui_limits_each_ip_across_sessions_before_model_work(monkeypatch, tmp_path):
+    """Share limits across tabs and keep a review usable when a request is denied."""
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(tmp_path / "downloads"))
+    monkeypatch.setenv("REPO_ANALYST_DAILY_ANALYSES", "1")
+    monkeypatch.setenv("REPO_ANALYST_DAILY_PLAN_REQUESTS", "3")
+    create_planner = Mock(side_effect=[
+        _planner("Read source", "Read configuration too"), _planner("Check tests"), _planner("Read the other repo"),
+    ])
+    monkeypatch.setattr("repo_analyst.planning.create_chat_model", create_planner)
+
+    def analyze_fixture(request, *, approved_steps, on_progress):
+        """Return a report only after the analysis quota permits the approval."""
+        plan = tuple({"content": step, "status": "completed"} for step in approved_steps)
+        return _fixture_report(request, plan, True)
+
+    analyze = Mock(side_effect=analyze_fixture)
+    monkeypatch.setattr(approval, "generate_report", analyze)
+    app = build_ui(ModelConfig(provider="openai", name="fixture"), render_public=True)
+
+    async def scenario():
+        """Enforce the quotas for each trusted Render IP despite changes to session and headers."""
+        form = ("https://github.com/example/fixture", "", "architecture", "")
+        render_headers = {"cf-connecting-ip": "192.0.2.1"}
+        missing_ip = Page(app, "missing-ip", headers={"x-forwarded-for": "192.0.2.1"})
+        denied, = await missing_ip.event("propose_plan", *form)
+        assert "Could not identify this visitor" in denied["input-error"]
+        create_planner.assert_not_called()
+
+        first = Page(app, "first", headers=render_headers)
+        second = Page(app, "second", headers=render_headers)
+        first_revision = (await first.event("propose_plan", *form))[-1]["plan-revision"]
+        second_revision = (await second.event("propose_plan", *form))[-1]["plan-revision"]
+        revised = (await first.event("revise_plan", first_revision, *form, "Include configuration."))[-1]
+        assert "Read configuration too" in revised["investigation-plan"]
+
+        denied = (await second.event("revise_plan", second_revision, *form, "Include setup."))[-1]
+        assert "limit of 3 plan requests" in denied["review-error"]
+        assert denied["plan-revision"] == second_revision
+
+        another_tab = Page(app, "fresh-tab", headers={**render_headers, "x-forwarded-for": "192.0.2.114"})
+        denied, = await another_tab.event("propose_plan", *form)
+        assert "limit of 3 plan requests" in denied["input-error"]
+        assert create_planner.call_count == 2
+
+        completed, = await first.event("approve_plan", revised["plan-revision"], *form)
+        assert completed["run-status"] == "Analysis completed."
+        denied, = await second.event("approve_plan", second_revision, *form)
+        assert "limit of 1 analysis starts" in denied["review-error"]
+        analyze.assert_called_once()
+        canceled, = await second.event("cancel_plan", second_revision, *form)
+        assert canceled["run-status"] == "Plan canceled."
+
+        other = Page(app, "different-ip", headers={"cf-connecting-ip": "192.0.2.2"})
+        other_revision = (await other.event("propose_plan", *form))[-1]["plan-revision"]
+        completed, = await other.event("approve_plan", other_revision, *form)
+        assert completed["run-status"] == "Analysis completed."
+        assert analyze.call_count == 2
 
     asyncio.run(scenario())

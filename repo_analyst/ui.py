@@ -1,6 +1,7 @@
 """Run a local Gradio workflow for planning and approving multi-agent analysis."""
 
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from queue import SimpleQueue
 from tempfile import TemporaryDirectory
@@ -18,6 +19,8 @@ from .pipeline import ReportProgress, save_report
 from .report import _text, render_report_data
 from .repository import RepositoryCloneError
 from .request import AnalysisMode, build_github_request
+from .settings import get_settings
+from .usage_limits import Action, PublicUsageLimiter, UsageLimitError
 
 
 _MODES = [
@@ -88,9 +91,29 @@ def _remove_downloads(directory: TemporaryDirectory | None) -> None:
         directory.cleanup()
 
 
-def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) -> gr.Blocks:
+def build_ui(
+    model: ModelConfig, *, workflow: AnalysisApproval | None = None, render_public: bool = False,
+) -> gr.Blocks:
     """Build the repository form and connect its review controls to the approval workflow."""
     workflow = workflow if workflow is not None else AnalysisApproval()
+    limiter = None
+    if render_public:
+        settings = get_settings()
+        limiter = PublicUsageLimiter(
+            analysis_limit=settings.repo_analyst_daily_analyses,
+            planning_limit=settings.repo_analyst_daily_plan_requests,
+        )
+
+    def charge_request(request: gr.Request, action: Action) -> None:
+        """Apply the quota using the visitor address supplied by Render's public edge."""
+        if limiter is not None:
+            headers = dict(getattr(request, "headers", {}))
+            limiter.check(headers.get("cf-connecting-ip", ""), action)
+
+    def clear_run(session: str, previous_report: TemporaryDirectory | None) -> None:
+        """Release the pending plan and downloaded files for a superseded run."""
+        workflow.invalidate(session)
+        _remove_downloads(previous_report)
 
     def discard_expired_review(state: _ReviewState | None) -> None:
         """Release the planning checkpoint if the exact review has expired."""
@@ -114,6 +137,11 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
                     mode = gr.Dropdown(_MODES, label="Analysis mode", value="full")
                 task = gr.Textbox(label="Task", placeholder="Optional focus. Required for Custom.", lines=3)
                 submit = gr.Button("Propose plan", variant="primary")
+                if limiter is not None:
+                    gr.Markdown(
+                        f"Each IP address has {limiter.analysis_limit} analysis starts and "
+                        f"{limiter.planning_limit} plan requests per 24 hours. Revisions count as plan requests."
+                    )
                 input_error = gr.Markdown(elem_id="input-error")
 
             with gr.Column(scale=2, min_width=360):
@@ -164,17 +192,22 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
             previous_report: TemporaryDirectory | None, request: gr.Request,
         ):
             """Validate the submitted form, then show the resulting plan at its approval pause."""
-            _remove_downloads(previous_report)
             session = _session_id(request)
-            workflow.invalidate(session)
             form = (repository_url, branch_name, analysis_mode, focus)
             try:
                 analysis_request = build_github_request(
                     repository_url or "", branch=branch_name, mode=analysis_mode, task=focus, model=model,
                 )
             except (ValueError, OSError) as error:
+                clear_run(session, previous_report)
                 yield {**show("Review the repository and scope."), input_error: _error_text(error)}
                 return
+            try:
+                charge_request(request, "planning")
+            except UsageLimitError as error:
+                yield {input_error: _error_text(error)}
+                return
+            clear_run(session, previous_report)
             yield show("Planning analysis…", busy=True)
             try:
                 pending = workflow.propose(session, analysis_request)
@@ -202,9 +235,16 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
             try:
                 updated = workflow.request_changes(
                     _session_id(request), thread_id=current.review.thread_id, interrupt_id=revision, feedback=notes,
+                    before_start=partial(charge_request, request, "planning"),
                 )
             except StalePlanError:
                 return
+            except UsageLimitError as error:
+                yield {
+                    **show("Awaiting approval", state=current, reviewable=True),
+                    feedback: gr.update(value=notes, interactive=True),
+                    review_error: _error_text(error),
+                }
             except Exception as error:
                 yield {**show("Planning stopped."), review_error: _error_text(error)}
             else:
@@ -228,6 +268,7 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
                 try:
                     result = workflow.approve(
                         session, thread_id=current.review.thread_id, interrupt_id=revision, on_progress=events.put,
+                        before_start=partial(charge_request, request, "analysis"),
                     )
                 except Exception as error:
                     events.put(error)
@@ -240,7 +281,7 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
                 last_steps = event.plan
                 phase = "Analyzing repository…" if event.phase == "analysis" else "Writing report…"
                 yield show(phase, state=current, steps=last_steps, busy=True)
-            if isinstance(event, StalePlanError):
+            if isinstance(event, (StalePlanError, UsageLimitError)):
                 yield {review_error: _error_text(event)}
             elif isinstance(event, Exception):
                 yield {**show("Analysis failed.", state=current, steps=last_steps), review_error: _error_text(event)}
@@ -287,8 +328,7 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
 
         def invalidate_plan(previous_report: TemporaryDirectory | None, request: gr.Request) -> dict:
             """Clear pending approval and previous results when the user changes the scope."""
-            _remove_downloads(previous_report)
-            workflow.invalidate(_session_id(request))
+            clear_run(_session_id(request), previous_report)
             return show("Propose a plan for the updated scope.")
 
         def close_session(request: gr.Request) -> None:

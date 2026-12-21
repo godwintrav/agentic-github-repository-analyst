@@ -4,16 +4,16 @@ A read-only agent that inspects GitHub or local repositories and produces Markdo
 
 ## Run an analysis
 
-Set `OPENAI_API_KEY` in the environment or the project’s `.env` file. From the project root, run the same architecture task with each agent:
+Set `OPENAI_API_KEY` in the environment or the project’s `.env` file. The OpenAI default is `gpt-6-luna`. Use `--model` to select a different model or to name an Ollama model. From the project root, run the same architecture task with each agent:
 
 ```bash
 uv run --locked python -m repo_analyst \
   --repo tests/fixtures/analyst_repository --mode architecture \
-  --provider openai --model gpt-5.4-mini --agent baseline
+  --provider openai --agent baseline
 
 uv run --locked python -m repo_analyst \
   --repo tests/fixtures/analyst_repository --mode architecture \
-  --provider openai --model gpt-5.4-mini --agent deep
+  --provider openai --agent deep
 ```
 
 Omitting `--agent` selects the baseline. Both variants print Markdown to the terminal. Use `--output` with a new file outside the repository being analyzed to save the report.
@@ -23,7 +23,7 @@ Use `--agent multi` for specialist delegation. Full analysis uses all four speci
 ```bash
 uv run --locked python -m repo_analyst \
   --repo tests/fixtures/analyst_repository --mode architecture \
-  --provider openai --model gpt-5.4-mini --agent multi --output architecture-report.md
+  --provider openai --agent multi --output architecture-report.md
 ```
 
 The `deep` and `multi` variants use a report writer to explain the verified findings in plain language. If the writer fails or has too little verified evidence, the CLI renders the verified data directly. Reports include findings, plan progress, coverage, and limitations, including for incomplete investigations.
@@ -38,11 +38,19 @@ Both report formats include local timing and call counts for investigation and r
 
 ## Run the Gradio app
 
+Install Git and uv, then run `uv sync --locked` from the project root. For OpenAI, set `OPENAI_API_KEY` in the environment or the project's `.env` file.
+
 ```bash
-uv run --locked python -m repo_analyst.ui --provider openai --model gpt-5.4-mini
+uv run --locked python -m repo_analyst.ui --provider openai
 ```
 
-Open the local URL printed in the terminal. Enter a public GitHub repository and choose an analysis mode. **Propose plan** shows the scope and ordered steps. Approve to start the multi-agent analysis, request changes with feedback, or cancel. After report writing, the verified Markdown report appears below the investigation plan. Partial results also show their available findings and limitations.
+Open the local URL printed in the terminal. Enter a public GitHub repository and optionally choose a branch. Select Full, Architecture, Security, Code quality, Testing, or Custom. Custom requires a task. For the other modes, the task is an optional focus.
+
+1. Click **Propose plan** to see the scope and ordered steps.
+2. Click **Approve** to start the multi-agent analysis. To revise it, enter feedback and click **Request changes**, then review the updated plan. **Cancel** discards the pending plan.
+3. Follow the plan progress while the agent investigates and writes the report. The verified Markdown appears below the plan, including available findings and limitations for an incomplete run.
+
+Use **Report downloads** below the report to save the Markdown, structured JSON, and any verified architecture or sequence diagrams as `.mmd` files. The Markdown includes the Mermaid diagrams inline. Save anything you want to keep before starting another plan, changing the scope, or closing the page.
 
 ## Trace a CLI run with LangSmith
 

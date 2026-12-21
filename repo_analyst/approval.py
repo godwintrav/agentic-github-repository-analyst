@@ -55,10 +55,11 @@ class AnalysisApproval:
     def approve(
         self, session_id: str, *, thread_id: str, interrupt_id: str,
         on_progress: Callable[[ReportProgress], None] | None = None,
+        before_start: Callable[[], None] | None = None,
     ) -> tuple[ReportData, ReportNarrative | None]:
         """Confirm the exact plan revision and run the shared multi-agent pipeline once."""
         operation = uuid4()
-        pending = self._claim(session_id, thread_id, interrupt_id, operation)
+        pending = self._claim(session_id, thread_id, interrupt_id, operation, before_start=before_start)
         try:
             pending.approve()
         finally:
@@ -70,13 +71,14 @@ class AnalysisApproval:
 
     def request_changes(
         self, session_id: str, *, thread_id: str, interrupt_id: str, feedback: str,
+        before_start: Callable[[], None] | None = None,
     ) -> PlanReview:
         """Reject the exact revision with feedback and pause again on the revised plan."""
         feedback = feedback.strip()
         if not feedback:
             raise ValueError("Describe what should change in the plan.")
         operation = uuid4()
-        pending = self._claim(session_id, thread_id, interrupt_id, operation)
+        pending = self._claim(session_id, thread_id, interrupt_id, operation, before_start=before_start)
         try:
             revised = pending.revise(feedback)
             return self._show_plan(session_id, operation, revised)
@@ -99,8 +101,9 @@ class AnalysisApproval:
 
     def _claim(
         self, session_id: str, thread_id: str, interrupt_id: str, operation: UUID | None = None,
+        *, before_start: Callable[[], None] | None = None,
     ) -> PendingAnalysisPlan:
-        """Remove a review from the pending set before any matching decision is processed."""
+        """Validate a decision and run its admission check before consuming the review."""
         with self._lock:
             pending = self._reviews.get(session_id)
             if (
@@ -108,6 +111,8 @@ class AnalysisApproval:
                 or pending.thread_id != thread_id or pending.interrupt_id != interrupt_id
             ):
                 raise StalePlanError("This plan revision is no longer awaiting review.")
+            if before_start is not None:
+                before_start()
             if operation is None:
                 del self._reviews[session_id]
             else:

@@ -352,7 +352,9 @@ def test_delegated_cli_saves_cited_architecture_artifacts(tmp_path, monkeypatch)
         return run_multi_analysis(request, run, model=model)
 
     monkeypatch.setattr(cli, "run_multi_analysis", run_scripted)
-    monkeypatch.setattr(cli, "write_report", Mock(return_value=ReportNarrative(
+    writer = Mock()
+    invoke_writer = writer.with_structured_output.return_value.invoke
+    invoke_writer.return_value = ReportNarrative(
         overview=["The application calls a readiness service."],
         sections=[
             {
@@ -364,7 +366,8 @@ def test_delegated_cli_saves_cited_architecture_artifacts(tmp_path, monkeypatch)
                 "finding_ids": ["F001"], "diagram_ids": ["sequence", "architecture"],
             },
         ],
-    )))
+    )
+    monkeypatch.setattr("repo_analyst.report_writer.create_chat_model", Mock(return_value=writer))
     app = typer.Typer()
     app.command()(cli.analyze)
     output = tmp_path / "report (overview).md"
@@ -373,6 +376,13 @@ def test_delegated_cli_saves_cited_architecture_artifacts(tmp_path, monkeypatch)
         "--provider", "openai", "--model", "test", "--output", str(output),
     ])
     assert result.exit_code == 0, result.output
+    invoke_writer.assert_called_once()
+    instructions, evidence = invoke_writer.call_args.args[0]
+    assert "Allowed diagram_ids: architecture, sequence." in instructions.content
+    writer_input = json.loads(evidence.content)
+    assert {item["id"] for item in writer_input["findings"]} == {"F001"}
+    assert writer_input["diagrams"]["flowchart"]["id"] == "architecture"
+    assert writer_input["diagrams"]["sequence"]["id"] == "sequence"
     markdown = output.read_text()
     assert "## Architecture coverage" in markdown
     assert "Cross-component execution path (covered)" in markdown

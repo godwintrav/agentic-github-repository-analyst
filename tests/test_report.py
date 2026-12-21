@@ -174,6 +174,8 @@ def test_report_writer_uses_verified_context_and_falls_back(tmp_path):
     model.with_structured_output.assert_called_once_with(ReportNarrative, method="json_schema")
     messages = invoke.call_args.args[0]
     assert "never seen this code" in messages[0].content
+    assert "Allowed finding_ids: F001." in messages[0].content
+    assert "Set diagram_ids to [] in every section." in messages[0].content
     payload = json.loads(messages[1].content)
     assert "summary" not in payload
     assert "invented_call" not in messages[1].content
@@ -190,6 +192,77 @@ def test_report_writer_uses_verified_context_and_falls_back(tmp_path):
     invoke.side_effect = TimeoutError
     assert write_report(data, None, model=model) is None
     assert "Findings with verified citations: 1." in render_report_data(data)
+
+
+@pytest.mark.parametrize("writer_outcome", ["success", "invalid_reference", "provider_error", "empty"])
+def test_deep_cli_keeps_markdown_and_json_in_sync(tmp_path, monkeypatch, writer_outcome):
+    """Exercise the real writer and saved reports for completed, partial, and empty investigations."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text('def readiness():\n    return "ready"\n', encoding="utf-8")
+    finding = Finding(
+        category="architecture", title="Ready response", severity="informational", confidence="high",
+        file_path="app.py", start_line=2, end_line=2, evidence='return "ready"',
+        description="The source returns the ready string.", impact="The response is fixed.",
+        recommendation="Document the response.",
+    )
+    rejected = finding.model_copy(update={"title": "Unsupported response", "evidence": 'return "unsupported"'})
+    status = "incomplete" if writer_outcome == "provider_error" else "completed"
+    empty = writer_outcome == "empty"
+
+    def run_scripted(request, run, *, agent_builder):
+        """Supply a repository read and a controlled draft to the actual report pipeline."""
+        assert agent_builder is cli.build_deep_analyst
+        read = next(tool for tool in run.tools if tool.name == "read_file")
+        read.invoke({"path": "app.py"})
+        return AnalysisResult(
+            status, "Stopped after one successful read." if status == "incomplete" else None,
+            AnalysisDraft(summary="Reviewed the fixture.", findings=[] if empty else [finding, rejected],
+                          limitations=["Static inspection only."]),
+            [{"content": "Read the response", "status": "completed"}], run.coverage(),
+        )
+
+    model = Mock()
+    invoke = model.with_structured_output.return_value.invoke
+    invoke.return_value = ReportNarrative(
+        overview=["The fixture returns a fixed readiness response."],
+        sections=[{
+            "heading": "Readiness response", "paragraphs": ["The source in app.py returns ready."],
+            "finding_ids": ["F999" if writer_outcome == "invalid_reference" else "F001"], "diagram_ids": [],
+        }],
+    )
+    if writer_outcome == "provider_error":
+        invoke.side_effect = TimeoutError
+    create_writer = Mock(return_value=model)
+    monkeypatch.setattr(cli, "run_analysis", run_scripted)
+    monkeypatch.setattr("repo_analyst.report_writer.create_chat_model", create_writer)
+
+    app = typer.Typer()
+    app.command()(cli.analyze)
+    output = tmp_path / "report.md"
+    result = CliRunner().invoke(app, [
+        "--repo", str(repo), "--agent", "deep", "--mode", "architecture",
+        "--provider", "openai", "--model", "fixture", "--output", str(output),
+    ])
+    assert result.exit_code == int(status == "incomplete"), result.output
+    assert invoke.call_count == create_writer.call_count == int(not empty)
+    markdown = output.read_text(encoding="utf-8")
+    payload = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+    assert payload["status"] == status and f"Status — {status}" in markdown
+    assert payload["mode"] == "architecture" and "Mode — architecture" in markdown
+    assert payload["coverage"]["files"]["app.py"]["lines_by_tool"] == {"read_file": [1, 2]}
+    assert "Source returned from 1 files." in markdown
+    assert "Static inspection only." in payload["limitations"] and "Static inspection only." in markdown
+    assert (payload["narrative"] is not None) == (writer_outcome == "success") == ("## Overview" in markdown)
+    assert "F999" not in markdown and "Unsupported response" not in markdown
+    if empty:
+        assert payload["findings"] == [] and payload["rejected"] == {}
+        assert "Findings with verified citations: 0. Excluded: 0." in markdown
+    else:
+        assert [item["finding"]["title"] for item in payload["findings"]] == ["Ready response"]
+        assert payload["rejected"] == {"Excerpt did not match the cited source": 1}
+        assert "Findings with verified citations: 1. Excluded: 1." in markdown
+        assert 'return "ready"' in markdown
 
 
 @pytest.mark.parametrize(

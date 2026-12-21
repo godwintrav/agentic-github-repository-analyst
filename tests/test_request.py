@@ -3,7 +3,8 @@ from langchain_ollama import ChatOllama
 from pydantic import ValidationError
 
 from repo_analyst.models import ModelConfig, create_chat_model
-from repo_analyst.request import AnalysisRequest
+from repo_analyst.repository import RepositoryError
+from repo_analyst.request import AnalysisRequest, build_github_request
 from repo_analyst.settings import get_settings
 
 
@@ -34,6 +35,41 @@ def test_custom_requires_task(task):
     """Reject custom requests without substantive instructions."""
     with pytest.raises(ValidationError, match="Custom analysis requires a nonblank task"):
         AnalysisRequest(repo="example", mode="custom", task=task)
+
+
+def test_github_request_defaults_to_full_with_optional_focus():
+    """Normalize browser fields and keep task text as a focus in the default mode."""
+    settings = ModelConfig(provider="openai", name="fixture")
+    request = build_github_request(
+        "  https://github.com/example/repo/  ", branch=" ", task=" Trace startup. ", model=settings,
+    )
+    assert request.repo == "https://github.com/example/repo.git"
+    assert request.branch is None and request.mode == "full"
+    assert request.task == "Trace startup." and request.model == settings
+
+    custom = build_github_request(
+        request.repo, branch=" feature/startup ", mode="custom", task="Trace startup.", model=settings,
+    )
+    assert custom.repo == request.repo and custom.branch == "feature/startup"
+    assert custom.mode == "custom" and custom.categories == ()
+
+
+@pytest.mark.parametrize("repo", [".", "http://github.com/example/repo", "https://github.com/example/repo/tree/main"])
+def test_github_request_rejects_non_repository_urls(repo):
+    """Reject local paths and unsupported GitHub URL forms at the UI boundary."""
+    with pytest.raises(RepositoryError, match="Use a public HTTPS GitHub repository URL"):
+        build_github_request(repo)
+
+
+def test_github_request_rejects_invalid_branch_and_scope():
+    """Reject malformed branch names and invalid modes or tasks during form validation."""
+    repo = "https://github.com/example/repo"
+    with pytest.raises(RepositoryError, match="Invalid branch name"):
+        build_github_request(repo, branch="feature..startup")
+    with pytest.raises(ValidationError, match="Custom analysis requires a nonblank task"):
+        build_github_request(repo, mode="custom", task=" ")
+    with pytest.raises(ValidationError, match="mode"):
+        build_github_request(repo, mode="multi")
 
 
 def test_openai_factory_reads_settings(monkeypatch, tmp_path, request):

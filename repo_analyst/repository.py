@@ -70,16 +70,24 @@ def _local_metadata(root: Path) -> tuple[str | None, str | None]:
     )
 
 
-def _github_source(source: str) -> tuple[str, str]:
+def parse_github_source(source: str) -> tuple[str, str]:
     """Validate the GitHub URL format and return the normalized clone URL and name."""
     match = _GITHUB_URL.fullmatch(source)
     if not match:
-        raise RepositoryError("Use a public HTTPS GitHub repository URL or a local directory.")
+        raise RepositoryError("Use a public HTTPS GitHub repository URL.")
     owner, slug = match.groups()
     name = slug.removesuffix(".git")
     if name in {"", ".", ".."}:
         raise RepositoryError("The GitHub URL must include a repository name.")
     return f"https://github.com/{owner}/{name}.git", name
+
+
+def validate_branch_name(branch: str, *, cwd: Path | None = None) -> None:
+    """Check branch syntax without fetching or opening a repository."""
+    if "\0" in branch or _git(
+        "check-ref-format", f"refs/heads/{branch}", cwd=cwd or Path.cwd()
+    ).returncode != 0:
+        raise RepositoryError(f"Invalid branch name: {branch!r}")
 
 
 @contextmanager
@@ -91,7 +99,7 @@ def open_repository(source: str | Path, *, branch: str | None = None) -> Iterato
     """
     remote = isinstance(source, str) and ("://" in source or source.startswith("git@"))
     if remote:
-        clone_source, name = _github_source(str(source))
+        clone_source, name = parse_github_source(str(source))
     else:
         try:
             root = Path(source).expanduser().resolve(strict=True)
@@ -112,10 +120,7 @@ def open_repository(source: str | Path, *, branch: str | None = None) -> Iterato
         root = parent / "checkout"
         args = ["clone", "--template=", "--single-branch", "--no-recurse-submodules"]
         if branch is not None:
-            if "\0" in branch or _git(
-                "check-ref-format", f"refs/heads/{branch}", cwd=parent
-            ).returncode != 0:
-                raise RepositoryError(f"Invalid branch name: {branch!r}")
+            validate_branch_name(branch, cwd=parent)
             args.append(f"--branch={branch}")
         args.extend(["--depth=1"] if remote else ["--local", "--no-hardlinks"])
         protocol = "https" if remote else "file"

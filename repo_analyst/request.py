@@ -6,6 +6,7 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, field_validator, model_validator
 
 from .models import ModelConfig
+from .repository import parse_github_source, validate_branch_name
 
 
 AnalysisCategory = Literal["architecture", "security", "quality", "testing"]
@@ -61,3 +62,25 @@ class AnalysisRequest(BaseModel):
         if self.mode == "custom":
             return ()
         return (self.mode,)
+
+
+def build_github_request(
+    repo: str,
+    *,
+    branch: str | None = None,
+    mode: AnalysisMode | None = None,
+    task: str | None = None,
+    model: ModelConfig | None = None,
+) -> AnalysisRequest:
+    """Validate a GitHub form submission before planning or cloning."""
+    clone_url, _ = parse_github_source(repo.strip())
+    request = AnalysisRequest(
+        repo=clone_url,
+        branch=(branch or "").strip() or None,
+        mode="full" if mode is None else mode,
+        task=task,
+        model=model,
+    )
+    if request.branch is not None:
+        validate_branch_name(request.branch)
+    return request

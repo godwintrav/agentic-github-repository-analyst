@@ -12,13 +12,16 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_openai import ChatOpenAI
 
 from repo_analyst import __main__ as cli
+from repo_analyst import approval, pipeline, repository
 from repo_analyst.analyst import build_analyst, run_analysis
+from repo_analyst.approval import AnalysisApproval, StalePlanError
 from repo_analyst.deep_analyst import build_deep_analyst
 from repo_analyst.multi_analyst import run_multi_analysis
+from repo_analyst.planning import PendingAnalysisPlan, propose_analysis_plan
 from repo_analyst.report import render_report
 from repo_analyst.report_writer import ReportNarrative
 from repo_analyst.repository_tools import open_repository_run
-from repo_analyst.request import AnalysisRequest
+from repo_analyst.request import AnalysisRequest, build_github_request
 from repo_analyst.specialists import ArchitectureDraft, ArchitectureReviewDraft, build_specialists
 
 
@@ -49,6 +52,210 @@ def _analysis_turns(reader="read_file"):
     yield _tool_call("write_todos", "plan", {"todos": [{"content": "Read source", "status": "in_progress"}]})
     yield _tool_call(reader, "read", {"path": "source.py"})
     yield _tool_call("write_todos", "done", {"todos": [{"content": "Read source", "status": "completed"}]})
+
+
+def test_planner_pauses_with_the_actual_plan_and_scope(monkeypatch):
+    """Check that two planning runs pause with independent checkpoints and no repository access."""
+
+    class PlanningModel(ScriptedAnalyst):
+        """Verify that the planner only binds its two planning tools."""
+
+        def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+            """Assert that neither source inspection nor delegation is exposed."""
+            assert {item.name for item in tools} == {"write_todos", "submit_analysis_plan"}
+            return super().bind_tools(tools, tool_choice=tool_choice, **kwargs)
+
+    clone = Mock(side_effect=AssertionError("Planning opened a Git checkout."))
+    investigate = Mock(side_effect=AssertionError("Planning started an investigation."))
+    monkeypatch.setattr("repo_analyst.repository._git", clone)
+    monkeypatch.setattr(pipeline, "run_multi_analysis", investigate)
+    request = build_github_request(
+        "https://github.com/example/fixture", mode="architecture", task="Trace the application entry point.",
+    )
+    steps = ["Locate the entry point", "Trace its dependencies"]
+    model = PlanningModel(responses=[
+        _tool_call("write_todos", "draft-plan", {"todos": [{"content": step, "status": "pending"} for step in steps]}),
+        _tool_call("submit_analysis_plan", "submit-plan", {"steps": steps}),
+    ])
+
+    first = propose_analysis_plan(request, model=model)
+    second = propose_analysis_plan(request, model=model)
+
+    assert first.request == request and first.request is not request
+    assert first.thread_id != second.thread_id
+    for pending in (first, second):
+        assert pending.steps == tuple(steps)
+        snapshot = pending.agent.get_state({"configurable": {"thread_id": pending.thread_id}})
+        scope = json.loads(snapshot.values["messages"][0].content)
+        assert scope["repo"] == request.repo and scope["mode"] == request.mode and scope["task"] == request.task
+        interrupt, = snapshot.interrupts
+        assert interrupt.id == pending.interrupt_id
+        action, = interrupt.value["action_requests"]
+        assert action["name"] == "submit_analysis_plan" and action["args"] == {"steps": steps}
+        assert interrupt.value["review_configs"][0]["allowed_decisions"] == ["approve", "reject"]
+        assert not any(isinstance(message, ToolMessage) and message.name == "submit_analysis_plan"
+                       for message in snapshot.values["messages"])
+    clone.assert_not_called()
+    investigate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("steps", "reason"), [([], "nonblank"), (["  "], "nonblank"), (["A different step"], "ordered to-do list")],
+)
+def test_planner_rejects_invalid_submissions(steps, reason):
+    """Return no reviewable plan for an empty, blank, or mismatched submission."""
+    model = ScriptedAnalyst(responses=[
+        _tool_call("write_todos", "draft-plan", {"todos": [{"content": "Read the source", "status": "pending"}]}),
+        _tool_call("submit_analysis_plan", "submit-plan", {"steps": steps}),
+    ])
+    request = build_github_request("https://github.com/example/fixture")
+    with pytest.raises(ValueError, match=reason):
+        propose_analysis_plan(request, model=model)
+
+
+def test_planner_rejects_plan_submission_with_a_parallel_edit():
+    """Keep the to-do list stable while the proposed plan is waiting for review."""
+    original = _tool_call("write_todos", "draft", {"todos": [{"content": "Read source", "status": "pending"}]})
+    submission = _tool_call("submit_analysis_plan", "submit", {"steps": ["Read source"]})
+    edit = _tool_call("write_todos", "change", {"todos": [{"content": "Read tests", "status": "pending"}]})
+    model = ScriptedAnalyst(responses=[original, AIMessage(content="", tool_calls=submission.tool_calls + edit.tool_calls)])
+    with pytest.raises(ValueError, match="submit one plan"):
+        propose_analysis_plan(build_github_request("https://github.com/example/fixture"), model=model)
+
+
+def _plan_turns(step, prefix):
+    """Script the two planning calls that end at the approval interrupt."""
+    return [
+        _tool_call("write_todos", f"{prefix}-todos", {"todos": [{"content": step, "status": "pending"}]}),
+        _tool_call("submit_analysis_plan", f"{prefix}-submit", {"steps": [step]}),
+    ]
+
+
+def test_approved_plan_runs_multi_agent_once_and_preserves_steps(git_repo, monkeypatch):
+    """Approve a real interrupt, open one fixture checkout, and preserve the reviewed to-do list."""
+    git = repository._git
+    checkouts = []
+
+    def clone_fixture(*args, cwd):
+        """Use a local fixture for the approved GitHub clone."""
+        if "clone" in args:
+            checkouts.append(Path(args[-1]))
+            assert args[-2] == "https://github.com/example/fixture.git"
+            return git("clone", "--branch=main", "--", git_repo.as_uri(), args[-1], cwd=cwd)
+        return git(*args, cwd=cwd)
+
+    monkeypatch.setattr(repository, "_git", clone_fixture)
+    workflow = AnalysisApproval()
+    request = build_github_request("https://github.com/example/fixture", mode="testing")
+    step = "Review the project checks"
+    review = workflow.propose("session", request, model=ScriptedAnalyst(responses=_plan_turns(step, "plan")))
+    assert checkouts == []
+    review.request.mode = "security"
+    draft = AIMessage(content='{"summary":"Checks reviewed.","findings":[],"limitations":[]}')
+    analyst = ScriptedAnalyst(responses=[
+        _tool_call("task", "delegate", {"subagent_type": "project-quality", "description": "Read source.py."}),
+        _tool_call("read_repository_file", "read", {"path": "source.py"}),
+        draft,
+        _tool_call("write_todos", "rewrite", {"todos": [{"content": "Different step", "status": "completed"}]}),
+        _tool_call("update_approved_plan", "done", {"statuses": ["completed"]}),
+        draft.model_copy(),
+    ], profile={"structured_output": True})
+    monkeypatch.setattr("repo_analyst.analyst.create_chat_model", Mock(return_value=analyst))
+    progress = []
+    data, narrative = workflow.approve(
+        "session", thread_id=review.thread_id, interrupt_id=review.interrupt_id, on_progress=progress.append,
+    )
+    assert len(checkouts) == 1 and not checkouts[0].exists()
+    assert data.agent == "multi" and data.mode == "testing" and data.status == "completed"
+    assert data.plan == ({"content": step, "status": "completed"},)
+    assert progress[0].phase == "analysis" and progress[0].plan == ({"content": step, "status": "pending"},)
+    assert any(event.phase == "analysis" and event.plan == data.plan for event in progress)
+    assert progress[-1].phase == "report_writing" and progress[-1].plan == data.plan
+    assert data.specialists[0].name == "project-quality" and narrative is None
+    assert any(message.status == "error" and "Use update_approved_plan" in message.content
+               for message in analyst.tool_history)
+    with pytest.raises(StalePlanError):
+        workflow.approve("session", thread_id=review.thread_id, interrupt_id=review.interrupt_id)
+    assert len(checkouts) == 1
+
+
+def test_approved_run_keeps_draft_after_repeated_status_updates(git_repo):
+    """End the status-update loop and keep verified investigation output and unresolved steps."""
+    request = AnalysisRequest(repo=git_repo, mode="testing")
+    step = "Review the project checks"
+    response = '{"summary":"Checks inspected.","findings":[],"limitations":["The plan has an unresolved step."]}'
+    model = ScriptedAnalyst(responses=[
+        _tool_call("task", "delegate", {"subagent_type": "project-quality", "description": "Read source.py."}),
+        _tool_call("read_repository_file", "read", {"path": "source.py"}),
+        AIMessage(content=response),
+        _tool_call("update_approved_plan", "wrong-count", {"statuses": []}),
+        _tool_call("update_approved_plan", "still-in-progress", {"statuses": ["in_progress"]}),
+        AIMessage(content=response),
+    ], profile={"structured_output": True})
+    with open_repository_run(request) as run:
+        result = run_multi_analysis(request, run, model=model, approved_steps=(step,))
+
+    assert result.status == "incomplete" and "unfinished plan" in result.reason
+    assert result.draft.summary == "Checks inspected."
+    assert result.delegations[0].draft is not None and result.coverage["file_count"] == 1
+    assert result.plan == [{"content": step, "status": "in_progress"}]
+    assert model.tool_choices.count("update_approved_plan") == 2
+
+
+def test_review_revisions_cancellation_and_scope_changes_block_stale_decisions(monkeypatch):
+    """Reject stale decisions across revisions, sessions, and scope changes before analysis."""
+    generate_report = Mock(side_effect=AssertionError("An unapproved request started analysis."))
+    monkeypatch.setattr(approval, "generate_report", generate_report)
+    workflow = AnalysisApproval()
+    request = build_github_request("https://github.com/example/fixture", mode="architecture")
+    model = ScriptedAnalyst(responses=[
+        *_plan_turns("Review source", "original"), *_plan_turns("Trace the entry point", "revision"),
+    ])
+    original = workflow.propose("session", request, model=model)
+    with pytest.raises(StalePlanError):
+        workflow.approve("different-session", thread_id=original.thread_id, interrupt_id=original.interrupt_id)
+    revised = workflow.request_changes(
+        "session", thread_id=original.thread_id, interrupt_id=original.interrupt_id, feedback="Focus on the entry point.",
+    )
+    assert revised.steps == ("Trace the entry point",)
+    assert revised.thread_id == original.thread_id and revised.interrupt_id != original.interrupt_id
+    assert any("Focus on the entry point." in message.content for message in model.tool_history)
+    with pytest.raises(StalePlanError):
+        workflow.approve("session", thread_id=original.thread_id, interrupt_id=original.interrupt_id)
+    workflow.cancel("session", thread_id=revised.thread_id, interrupt_id=revised.interrupt_id)
+    with pytest.raises(StalePlanError):
+        workflow.approve("session", thread_id=revised.thread_id, interrupt_id=revised.interrupt_id)
+
+    custom = build_github_request(request.repo, mode="custom", task="Explain the entry point.")
+    next_review = workflow.propose(
+        "session", custom, model=ScriptedAnalyst(responses=_plan_turns("Follow startup", "custom")),
+    )
+    workflow.invalidate("session")
+    with pytest.raises(StalePlanError):
+        workflow.approve("session", thread_id=next_review.thread_id, interrupt_id=next_review.interrupt_id)
+    generate_report.assert_not_called()
+
+
+def test_duplicate_approval_and_scope_change_during_resume(monkeypatch):
+    """Block duplicate clicks and invalidate the run if the form changes before admission."""
+    workflow = AnalysisApproval()
+    request = build_github_request("https://github.com/example/fixture")
+    review = workflow.propose("session", request, model=ScriptedAnalyst(responses=_plan_turns("Read source", "plan")))
+    generate_report = Mock()
+    monkeypatch.setattr(approval, "generate_report", generate_report)
+    resume = PendingAnalysisPlan.approve
+
+    def resume_with_scope_change(pending):
+        """Simulate a second approval and then a scope change during the first resume."""
+        with pytest.raises(StalePlanError):
+            workflow.approve("session", thread_id=review.thread_id, interrupt_id=review.interrupt_id)
+        workflow.invalidate("session")
+        resume(pending)
+
+    monkeypatch.setattr(PendingAnalysisPlan, "approve", resume_with_scope_change)
+    with pytest.raises(StalePlanError):
+        workflow.approve("session", thread_id=review.thread_id, interrupt_id=review.interrupt_id)
+    generate_report.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -293,6 +500,7 @@ def test_delegated_cli_saves_cited_architecture_artifacts(tmp_path, monkeypatch)
         "recommendation": "Keep the service contract explicit.",
     }
     mermaid = (
+        '---\nconfig:\n  htmlLabels: false\n---\n'
         'flowchart LR\n    node_1["Entry point"]\n    node_2["Readiness service"]\n'
         '    node_1 -->|"Call readiness()"| node_2'
     )
@@ -347,11 +555,11 @@ def test_delegated_cli_saves_cited_architecture_artifacts(tmp_path, monkeypatch)
         profile={"structured_output": True},
     )
 
-    def run_scripted(request, run):
+    def run_scripted(request, run, *, approved_steps=None, on_plan_update=None):
         """Inject the scripted model into the normal multi-agent CLI route."""
-        return run_multi_analysis(request, run, model=model)
+        return run_multi_analysis(request, run, model=model, approved_steps=approved_steps, on_plan_update=on_plan_update)
 
-    monkeypatch.setattr(cli, "run_multi_analysis", run_scripted)
+    monkeypatch.setattr(pipeline, "run_multi_analysis", run_scripted)
     writer = Mock()
     invoke_writer = writer.with_structured_output.return_value.invoke
     invoke_writer.return_value = ReportNarrative(

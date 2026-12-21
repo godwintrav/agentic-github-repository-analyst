@@ -36,6 +36,14 @@ Saving `architecture-report.md` also creates `architecture-report.json` with the
 
 Both report formats include local timing and call counts for investigation and report writing. Investigation includes delegated model calls, planning, and tools. Report writing has its own metrics for `deep` and `multi`. Counts cover LangChain invocations and their errors, including recoverable repository tool errors. The reports show token totals for the calls that supplied usage. Phase timings exclude checkout, citation validation, and artifact export.
 
+## Run the Gradio app
+
+```bash
+uv run --locked python -m repo_analyst.ui --provider openai --model gpt-5.4-mini
+```
+
+Open the local URL printed in the terminal. Enter a public GitHub repository and choose an analysis mode. **Propose plan** shows the scope and ordered steps. Approve to start the multi-agent analysis, request changes with feedback, or cancel. After report writing, the verified Markdown report appears below the investigation plan. Partial results also show their available findings and limitations.
+
 ## Trace a CLI run with LangSmith
 
 Add these settings to the project’s `.env` file, then run the same CLI command with a new output filename:

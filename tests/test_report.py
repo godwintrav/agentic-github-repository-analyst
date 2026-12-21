@@ -6,6 +6,7 @@ import typer
 from typer.testing import CliRunner
 
 from repo_analyst import __main__ as cli
+from repo_analyst import pipeline, repository
 from repo_analyst.analyst import AnalysisResult
 from repo_analyst.diagrams import build_flowchart
 from repo_analyst.findings import AnalysisDraft, DelegationResult, Finding
@@ -14,7 +15,7 @@ from repo_analyst.report import (
 )
 from repo_analyst.report_writer import ReportNarrative, write_report
 from repo_analyst.repository_tools import open_repository_run
-from repo_analyst.request import AnalysisRequest
+from repo_analyst.request import AnalysisRequest, build_github_request
 from repo_analyst.specialists import ArchitectureDiagram, ArchitectureDraft, ArchitectureReviewDraft, SequenceStep
 
 
@@ -194,6 +195,66 @@ def test_report_writer_uses_verified_context_and_falls_back(tmp_path):
     assert "Findings with verified citations: 1." in render_report_data(data)
 
 
+def test_shared_pipeline_renders_github_report_after_checkout_cleanup(git_repo, tmp_path, monkeypatch):
+    """Verify the default multi-agent route, checkout lifetime, and caller-independent export."""
+    actual_git = repository._git
+    clone_requests = []
+
+    def clone_fixture(*args, cwd):
+        """Cover the public URL path with a local fixture checkout and no network request."""
+        if "clone" not in args:
+            return actual_git(*args, cwd=cwd)
+        clone_requests.append(args[-2])
+        return actual_git("clone", "--branch=feature", "--", git_repo.as_uri(), args[-1], cwd=cwd)
+
+    monkeypatch.setattr(repository, "_git", clone_fixture)
+    request = build_github_request("https://github.com/example/fixture", branch="feature", mode="architecture")
+    assert clone_requests == []
+    checkouts = []
+
+    def analyze_fixture(request, run, *, approved_steps=None, on_plan_update=None):
+        """Supply a cited finding while the checked-out fixture is available."""
+        checkouts.append(run.explorer.repository.root)
+        read = next(tool for tool in run.tools if tool.name == "read_file")
+        read.invoke({"path": "source.py"})
+        finding = Finding(
+            category="architecture", title="Feature message", severity="informational", confidence="high",
+            file_path="source.py", start_line=1, end_line=1, evidence="message = 'feature'",
+            description="The module sets the message.", impact="The value is fixed.",
+            recommendation="Document the fixture value.",
+        )
+        return AnalysisResult(
+            "completed", None, AnalysisDraft(summary="A feature fixture.", findings=[finding], limitations=[]),
+            [], run.coverage(),
+        )
+
+    analyze_multi = Mock(side_effect=analyze_fixture)
+    monkeypatch.setattr(pipeline, "run_multi_analysis", analyze_multi)
+    writer = Mock(return_value=ReportNarrative(
+        overview=["The fixture defines a feature message."],
+        sections=[{
+            "heading": "Module", "paragraphs": ["The module sets the fixture value."],
+            "finding_ids": ["F001"], "diagram_ids": [],
+        }],
+    ))
+    monkeypatch.setattr(pipeline, "write_report", writer)
+
+    data, narrative = pipeline.generate_report(request)
+    analyze_multi.assert_called_once()
+    writer.assert_called_once()
+    assert clone_requests == ["https://github.com/example/fixture.git"]
+    assert not checkouts[0].exists()
+    assert data.agent == "multi" and data.branch == "feature" and data.commit
+    assert [item.finding.evidence for item in data.findings] == ["message = 'feature'"]
+
+    output = tmp_path / "shared-report.md"
+    artifacts = pipeline.save_report(output, data, narrative)
+    assert artifacts[-1].status == "saved" and artifacts[-1].filename == "shared-report.json"
+    markdown = output.read_text(encoding="utf-8")
+    assert "The fixture defines a feature message." in markdown
+    assert "message = 'feature'" in markdown
+
+
 @pytest.mark.parametrize("writer_outcome", ["success", "invalid_reference", "provider_error", "empty"])
 def test_deep_cli_keeps_markdown_and_json_in_sync(tmp_path, monkeypatch, writer_outcome):
     """Exercise the real writer and saved reports for completed, partial, and empty investigations."""
@@ -210,9 +271,9 @@ def test_deep_cli_keeps_markdown_and_json_in_sync(tmp_path, monkeypatch, writer_
     status = "incomplete" if writer_outcome == "provider_error" else "completed"
     empty = writer_outcome == "empty"
 
-    def run_scripted(request, run, *, agent_builder):
+    def run_scripted(request, run, *, agent_builder, on_plan_update=None):
         """Supply a repository read and a controlled draft to the actual report pipeline."""
-        assert agent_builder is cli.build_deep_analyst
+        assert agent_builder is pipeline.build_deep_analyst
         read = next(tool for tool in run.tools if tool.name == "read_file")
         read.invoke({"path": "app.py"})
         return AnalysisResult(
@@ -234,7 +295,7 @@ def test_deep_cli_keeps_markdown_and_json_in_sync(tmp_path, monkeypatch, writer_
     if writer_outcome == "provider_error":
         invoke.side_effect = TimeoutError
     create_writer = Mock(return_value=model)
-    monkeypatch.setattr(cli, "run_analysis", run_scripted)
+    monkeypatch.setattr(pipeline, "run_analysis", run_scripted)
     monkeypatch.setattr("repo_analyst.report_writer.create_chat_model", create_writer)
 
     app = typer.Typer()
@@ -267,7 +328,7 @@ def test_deep_cli_keeps_markdown_and_json_in_sync(tmp_path, monkeypatch, writer_
 
 @pytest.mark.parametrize(
     ("agent_args", "variant", "builder"),
-    [([], "baseline", cli.build_analyst), (["--agent", "deep"], "deep", cli.build_deep_analyst)],
+    [([], "baseline", pipeline.build_analyst), (["--agent", "deep"], "deep", pipeline.build_deep_analyst)],
 )
 def test_cli_writes_incomplete_report_outside_checkout(tmp_path, monkeypatch, agent_args, variant, builder):
     """Route both CLI variants and label partial reports saved outside the target."""
@@ -276,19 +337,25 @@ def test_cli_writes_incomplete_report_outside_checkout(tmp_path, monkeypatch, ag
     app = typer.Typer()
     app.command()(cli.analyze)
 
-    def stop_early(request, run, *, agent_builder):
+    def stop_early(request, run, *, agent_builder, on_plan_update=None):
         """Return the partial result that a bounded agent run would produce."""
         assert agent_builder is builder
         assert request.mode == "architecture"
         return AnalysisResult("incomplete", "Model call limit.", None, [], run.coverage())
 
-    monkeypatch.setattr(cli, "run_analysis", stop_early)
+    run_analysis = Mock(side_effect=stop_early)
+    monkeypatch.setattr(pipeline, "run_analysis", run_analysis)
     writer = Mock(return_value=None)
-    monkeypatch.setattr(cli, "write_report", writer)
+    monkeypatch.setattr(pipeline, "write_report", writer)
     args = ["--repo", str(repo), "--provider", "ollama", "--model", "test", "--mode", "architecture", *agent_args]
     inside = repo / "report.md"
     assert CliRunner().invoke(app, [*args, "--output", str(inside)]).exit_code == 2
     assert not inside.exists()
+    existing_output = tmp_path / "previous.md"
+    existing_output.write_text("Previous report", encoding="utf-8")
+    assert CliRunner().invoke(app, [*args, "--output", str(existing_output)]).exit_code == 2
+    assert existing_output.read_text(encoding="utf-8") == "Previous report"
+    run_analysis.assert_not_called()
     output = tmp_path / "report.md"
     result = CliRunner().invoke(app, [*args, "--output", str(output)])
     assert result.exit_code == 1
@@ -339,7 +406,7 @@ def test_multi_cli_preserves_partial_findings_and_exports_diagram(tmp_path, monk
     app = typer.Typer()
     app.command()(cli.analyze)
 
-    def partial_result(request, run):
+    def partial_result(request, run, *, approved_steps=None, on_plan_update=None):
         """Return a valid architecture result next to a failed specialist and invalid synthesis."""
         read = next(tool for tool in run.tools if tool.name == "read_file")
         read.invoke({"path": "app.py", "end_line": 1})
@@ -355,10 +422,10 @@ def test_multi_cli_preserves_partial_findings_and_exports_diagram(tmp_path, monk
         assert ("App", "Service", None) in diagram.edges
         raise RuntimeError("Graphviz is unavailable.")
 
-    monkeypatch.setattr(cli, "run_multi_analysis", partial_result)
+    monkeypatch.setattr(pipeline, "run_multi_analysis", partial_result)
     writer = Mock(return_value=None)
-    monkeypatch.setattr(cli, "write_report", writer)
-    monkeypatch.setattr(cli, "render_flowchart_png", missing_renderer)
+    monkeypatch.setattr(pipeline, "write_report", writer)
+    monkeypatch.setattr(pipeline, "render_flowchart_png", missing_renderer)
     output = tmp_path / "report.md"
     result = CliRunner().invoke(app, [
         "--repo", str(repo), "--provider", "ollama", "--model", "test",

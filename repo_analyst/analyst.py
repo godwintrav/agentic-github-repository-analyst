@@ -12,14 +12,19 @@ from langchain.agents.middleware import (
     ModelResponse,
     TodoListMiddleware,
     ToolCallLimitMiddleware,
+    ToolCallRequest,
+    before_agent,
     wrap_model_call,
+    wrap_tool_call,
 )
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
 from langchain.agents.structured_output import ProviderStrategy
 from langchain.chat_models import BaseChatModel
-from langchain.messages import SystemMessage
+from langchain.messages import SystemMessage, ToolMessage
+from langchain.tools import ToolRuntime, tool
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command
 
 from .findings import AnalysisDraft, DelegationResult
 from .metrics import MeasurePhase, PhaseMetrics
@@ -30,8 +35,8 @@ from .request import AnalysisRequest
 
 
 _ANALYST_PROMPT = """You are a read-only repository analyst.
-Start every investigation by calling write_todos. Read repository source to support the
-analysis, even when you ultimately have no findings. Update the
+Start by calling write_todos when the application has not supplied an approved plan.
+Read repository source to support the analysis, even when you ultimately have no findings. Update the
 todo statuses as you work and describe unfinished items in the final limitations.
 In full mode, attempt every listed category. Keep targeted modes within their listed
 category, using the optional focus to prioritize work. In custom mode, follow the task scope.
@@ -56,6 +61,11 @@ class AnalysisResult:
     investigation_metrics: PhaseMetrics | None = None
 
 
+PlanUpdate = Callable[[tuple[dict[str, str], ...]], None]
+PlanStatus = Literal["pending", "in_progress", "completed"]
+_CLOSING_STATUS_ATTEMPTS = 2
+
+
 def _request_message(request: AnalysisRequest) -> str:
     """Describe the selected scope and optional task to the agent."""
     scope = ", ".join(request.categories) or "Defined by the custom task"
@@ -70,16 +80,23 @@ def _analysis_middleware(
     tool_call_limit: int,
     incomplete_delegation: Callable[[], str | None] | None = None,
     require_delegation: bool = False,
+    approved_steps: tuple[str, ...] | None = None,
 ) -> list[AgentMiddleware]:
     """Create the shared planning, investigation, and call-limit middleware."""
     if model_call_limit < 1 or tool_call_limit < 1:
         raise ValueError("Model and tool call limits must be positive.")
+    closing_status_attempts = 0
 
     @wrap_model_call
     def require_investigation(
         model_request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
     ) -> ModelResponse:
-        """Expose planning first and enable structured output once source was inspected."""
+        """Gate planning and delegation, then allow a draft after source inspection."""
+        nonlocal closing_status_attempts
+        if approved_steps is not None:
+            model_request = model_request.override(tools=[
+                tool for tool in model_request.tools if getattr(tool, "name", None) != "write_todos"
+            ])
         plan = model_request.state.get("todos", [])
         if not plan or any(not item["content"].strip() for item in plan):
             planning_tools = [
@@ -103,26 +120,74 @@ def _analysis_middleware(
                 system_message=SystemMessage(content=f"{prompt.content if prompt else ''}\n{remaining}"),
             ))
         unfinished = any(item["status"] != "completed" for item in plan)
-        if require_delegation and unfinished and run.coverage()["file_count"]:
+        inspected_source = bool(run.coverage()["file_count"])
+        if require_delegation and unfinished and inspected_source:
             prompt = model_request.system_message
+            if approved_steps is not None:
+                if closing_status_attempts >= _CLOSING_STATUS_ATTEMPTS:
+                    return handler(model_request.override(
+                        tools=[], tool_choice=None,
+                        system_message=SystemMessage(content=(
+                            f"{prompt.content if prompt else ''}\nWrite the structured draft now. "
+                            "Describe the remaining approved steps in the limitations."
+                        )),
+                    ))
+                closing_status_attempts += 1
             return handler(model_request.override(
                 response_format=None,
-                tool_choice="write_todos",
+                tool_choice="update_approved_plan" if approved_steps is not None else "write_todos",
                 system_message=SystemMessage(content=(
                     f"{prompt.content if prompt else ''}\nThe required specialist attempts have finished. "
                     "Update the plan to reflect completed work and document gaps in the draft."
                 )),
             ))
-        if not run.coverage()["file_count"] or unfinished:
+        if not inspected_source or (unfinished and approved_steps is None):
             return handler(model_request.override(response_format=None))
         return handler(model_request)
 
-    return [
+    middleware = [
         TodoListMiddleware(),
         ModelCallLimitMiddleware(run_limit=model_call_limit, exit_behavior="error"),
         ToolCallLimitMiddleware(run_limit=tool_call_limit, exit_behavior="error"),
         require_investigation,
     ]
+    if approved_steps is not None:
+        @tool
+        def update_approved_plan(statuses: list[PlanStatus], runtime: ToolRuntime) -> Command | ToolMessage:
+            """Set one status for each approved step in its original order."""
+            if len(statuses) != len(approved_steps):
+                return ToolMessage(
+                    f"Supply exactly {len(approved_steps)} statuses in the approved step order.",
+                    tool_call_id=runtime.tool_call_id, status="error",
+                )
+            todos = [
+                {"content": step, "status": status}
+                for step, status in zip(approved_steps, statuses, strict=True)
+            ]
+            return Command(update={
+                "todos": todos,
+                "messages": [ToolMessage(f"Updated the approved plan statuses to {statuses}.",
+                                         tool_call_id=runtime.tool_call_id)],
+            })
+
+        @before_agent(tools=[update_approved_plan])
+        def seed_approved_plan(state, runtime):
+            """Start investigation with the reviewed steps and pending statuses."""
+            return {"todos": [{"content": step, "status": "pending"} for step in approved_steps]}
+
+        @wrap_tool_call
+        def preserve_approved_plan(request: ToolCallRequest, handler):
+            """Reject attempts to replace the approved to-do list through the generic tool."""
+            call = request.tool_call
+            if call["name"] == "write_todos":
+                return ToolMessage(
+                    "Use update_approved_plan with one status per approved step.",
+                    tool_call_id=call["id"], status="error",
+                )
+            return handler(request)
+
+        middleware.extend([seed_approved_plan, preserve_approved_plan])
+    return middleware
 
 
 def build_analyst(
@@ -152,6 +217,7 @@ def run_analysis(
     model_call_limit: int = 250,
     tool_call_limit: int = 500,
     agent_builder: Callable[..., CompiledStateGraph] = build_analyst,
+    on_plan_update: PlanUpdate | None = None,
 ) -> AnalysisResult:
     """Run either analyst builder with the same request, progress, and result handling."""
     metrics = MeasurePhase()
@@ -163,13 +229,18 @@ def run_analysis(
     )
     state = {}
     reason = None
+    last_plan = ()
     try:
         for state in agent.stream(
             {"messages": [{"role": "user", "content": _request_message(request)}]},
             config={"recursion_limit": 8 * model_call_limit + 16, "callbacks": [metrics]},
             stream_mode="values",
         ):
-            pass
+            if on_plan_update is not None:
+                plan = tuple(dict(item) for item in state.get("todos", ()))
+                if plan != last_plan:
+                    last_plan = plan
+                    on_plan_update(plan)
     except (ModelCallLimitExceededError, ToolCallLimitExceededError) as exc:
         reason = redact_source(str(exc))
     except Exception as exc:

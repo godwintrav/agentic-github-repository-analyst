@@ -5,6 +5,7 @@ description = "Read-only technical analysis of GitHub and local repositories"
 requires-python = ">=3.11"
 dependencies = [
     "deepagents>=0.7,<1",
+    "gradio>=6.34,<7",
     "langchain>=1,<2",
     "langchain-ollama>=1,<2",
     "langchain-openai>=1,<2",

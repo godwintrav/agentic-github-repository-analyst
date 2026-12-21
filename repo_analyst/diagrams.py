@@ -70,7 +70,8 @@ def build_flowchart(diagram: ArchitectureDiagram) -> Flowchart:
         nodes[node.id] = label
 
     identifiers = {node: f"node_{index}" for index, node in enumerate(nodes, start=1)}
-    lines = ["flowchart LR"]
+    # SVG labels keep the node colors independent of a Markdown viewer's HTML text styles.
+    lines = ["---", "config:", "  htmlLabels: false", "---", "flowchart LR"]
     for node, label in nodes.items():
         lines.append(f'    {identifiers[node]}["{_mermaid_label(label)}"]')
 

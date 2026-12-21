@@ -28,7 +28,7 @@ from langgraph.types import Command
 
 from .findings import AnalysisDraft, DelegationResult
 from .metrics import MeasurePhase, PhaseMetrics
-from .models import create_chat_model
+from .models import create_chat_model, provider_error_hint
 from .redaction import redact_source
 from .repository_tools import RepositoryRun
 from .request import AnalysisRequest
@@ -64,6 +64,15 @@ class AnalysisResult:
 PlanUpdate = Callable[[tuple[dict[str, str], ...]], None]
 PlanStatus = Literal["pending", "in_progress", "completed"]
 _CLOSING_STATUS_ATTEMPTS = 2
+
+
+def investigation_error_hint(error: Exception) -> str | None:
+    """Offer a recovery action for a call-limit or model provider failure."""
+    if isinstance(error, ToolCallLimitExceededError):
+        return "The repository tool-call budget was exhausted. Retry with a task focused on a smaller part of the repository."
+    if isinstance(error, ModelCallLimitExceededError):
+        return "The model-call budget was exhausted. Retry with a task focused on one question."
+    return provider_error_hint(error)
 
 
 def _request_message(request: AnalysisRequest) -> str:
@@ -241,11 +250,14 @@ def run_analysis(
                 if plan != last_plan:
                     last_plan = plan
                     on_plan_update(plan)
-    except (ModelCallLimitExceededError, ToolCallLimitExceededError) as exc:
-        reason = redact_source(str(exc))
     except Exception as exc:
-        # Provider and tool errors can contain source or request data.
-        reason = f"Agent execution stopped ({type(exc).__name__})."
+        if isinstance(exc, (ModelCallLimitExceededError, ToolCallLimitExceededError)):
+            reason = redact_source(str(exc))
+        else:
+            # Provider and tool errors can contain source or request data.
+            reason = f"Agent execution stopped ({type(exc).__name__})."
+        if hint := investigation_error_hint(exc):
+            reason += f" {hint}"
 
     draft = state.get("structured_response")
     plan = state.get("todos", [])

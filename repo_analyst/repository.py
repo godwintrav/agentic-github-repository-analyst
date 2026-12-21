@@ -20,6 +20,10 @@ class RepositoryError(ValueError):
     """The requested repository could not be opened."""
 
 
+class RepositoryCloneError(RepositoryError):
+    """Git could not clone the requested repository and branch."""
+
+
 @dataclass(frozen=True)
 class Repository:
     root: Path
@@ -53,9 +57,9 @@ def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
             timeout=120,
         )
     except FileNotFoundError as exc:
-        raise RepositoryError("Git is required to inspect Git repositories.") from exc
+        raise RepositoryError("Git is required to inspect Git repositories. Install Git and make it available on PATH.") from exc
     except subprocess.TimeoutExpired as exc:
-        raise RepositoryError("Git operation timed out after 120 seconds.") from exc
+        raise RepositoryError("Git operation timed out after 120 seconds. Check your connection and try again.") from exc
 
 
 def _local_metadata(root: Path) -> tuple[str | None, str | None]:
@@ -131,7 +135,7 @@ def open_repository(source: str | Path, *, branch: str | None = None) -> Iterato
             *args, "--", clone_source, str(root), cwd=parent,
         )
         if result.returncode != 0:
-            raise RepositoryError(f"Git clone failed: {result.stderr.strip()}")
+            raise RepositoryCloneError(f"Git clone failed: {result.stderr.strip()}")
         current_branch, commit = _local_metadata(root)
         if branch is not None and current_branch != branch:
             raise RepositoryError(f"Branch not found: {branch!r}")

@@ -9,13 +9,13 @@ from typer.testing import CliRunner
 from deepagents import create_deep_agent
 from langchain.messages import AIMessage, ToolMessage
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_openai import ChatOpenAI
 
 from repo_analyst import __main__ as cli
 from repo_analyst import approval, pipeline, repository
 from repo_analyst.analyst import build_analyst, run_analysis
 from repo_analyst.approval import AnalysisApproval, StalePlanError
 from repo_analyst.deep_analyst import build_deep_analyst
+from repo_analyst.models import ModelConfig, create_chat_model
 from repo_analyst.multi_analyst import run_multi_analysis
 from repo_analyst.planning import PendingAnalysisPlan, propose_analysis_plan
 from repo_analyst.report import render_report
@@ -309,7 +309,9 @@ def test_metrics_count_model_failure(git_repo, monkeypatch):
         result = run_analysis(request, run, model=model)
 
     assert result.status == "incomplete"
-    assert result.reason == "Agent execution stopped (TimeoutError)."
+    assert result.reason == (
+        "Agent execution stopped (TimeoutError). The model request timed out. Retry, or narrow the task if it keeps timing out."
+    )
     assert result.investigation_metrics.model_calls == 1
     assert result.investigation_metrics.failed_model_calls == 1
     assert result.investigation_metrics.tool_calls == 0
@@ -371,16 +373,22 @@ def test_deep_agents_task_returns_cited_architecture_draft(git_repo):
     assert received.diagram.model_dump() == diagram
 
 
-def test_openai_architecture_schema_requires_checklist_and_attached_evidence(git_repo):
-    """Verify the OpenAI request uses bare refs and requires coverage and diagram evidence."""
+def test_openai_architecture_schema_requires_checklist_and_attached_evidence(git_repo, monkeypatch):
+    """Verify Luna sends repository tools and the strict architecture schema through Responses."""
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
     request = AnalysisRequest(repo=git_repo, mode="architecture")
-    model = ChatOpenAI(model="gpt-5.4-mini", api_key="fixture")
+    model = create_chat_model(ModelConfig(provider="openai"))
     with open_repository_run(request) as run:
         specialist = build_specialists(run, architecture_schema=ArchitectureReviewDraft)["architecture"]
         response_format = specialist["response_format"].to_model_kwargs()
         bound = model.bind_tools(specialist["tools"], **response_format)
 
-    contract = bound.kwargs["response_format"]["json_schema"]
+    payload = model._get_request_payload("Review the fixture.", **bound.kwargs)
+    assert payload["model"] == "gpt-6-luna"
+    assert payload["reasoning"] == {"effort": "none"}
+    assert payload["store"] is False
+    assert any(tool["name"] == "read_repository_file" for tool in payload["tools"])
+    contract = payload["text"]["format"]
     assert contract["strict"] is True
     schema = contract["schema"]
     pending = [schema]
@@ -662,6 +670,7 @@ def test_multi_agent_stops_retrying_an_exhausted_specialist(git_repo):
     assert "Attempt limit reached for: architecture" in result.reason
     assert len(result.delegations) == 2
     assert all("ToolCallLimitExceededError" in item.error for item in result.delegations)
+    assert all("Retry with a task focused on a smaller part" in item.error for item in result.delegations)
     assert any("reached its attempt limit" in message.content for message in model.tool_history)
     assert result.coverage["file_count"] == 1
     assert result.draft is not None

@@ -17,7 +17,7 @@ from langchain.chat_models import BaseChatModel
 from langchain.messages import ToolMessage
 from langgraph.types import Command
 
-from .analyst import AnalysisResult, PlanUpdate, _analysis_middleware, run_analysis
+from .analyst import AnalysisResult, PlanUpdate, _analysis_middleware, investigation_error_hint, run_analysis
 from .deep_analyst import _build_deep_agent
 from .findings import AnalysisDraft, DelegationResult
 from .report import verify_architecture_coverage
@@ -113,6 +113,7 @@ def run_multi_analysis(
             )
             attempted = set(attempts)
             exhausted = {name for name, count in attempts.items() if count >= specialist_attempt_limit}
+            errors = {outcome.specialist for outcome in outcomes if outcome.error}
         missing = (required or attempted) - successful
         failed = missing & exhausted
         if not include_exhausted:
@@ -124,6 +125,8 @@ def run_multi_analysis(
             )
             if "architecture" in failed and architecture_gaps:
                 reason += " Unresolved architecture coverage: " + " ".join(architecture_gaps)
+            if failed & errors:
+                reason += " Review the failed specialist outcomes for details."
             return reason
         if missing:
             outstanding = "Finish investigations with these specialists: " + ", ".join(sorted(missing)) + "."
@@ -181,7 +184,8 @@ def run_multi_analysis(
         except Exception as exc:
             error = f"{name} investigation failed ({type(exc).__name__})."
             with lock:
-                outcomes.append(DelegationResult(specialist=name, error=error))
+                hint = investigation_error_hint(exc)
+                outcomes.append(DelegationResult(specialist=name, error=f"{error} {hint}" if hint else error))
             return ToolMessage(error, tool_call_id=call["id"], status="error")
         with lock:
             outcomes.append(DelegationResult(

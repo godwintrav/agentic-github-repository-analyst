@@ -1,7 +1,9 @@
 """Run a local Gradio workflow for planning and approving multi-agent analysis."""
 
 from dataclasses import dataclass
+from pathlib import Path
 from queue import SimpleQueue
+from tempfile import TemporaryDirectory
 from threading import Thread
 from typing import Annotated
 
@@ -10,9 +12,11 @@ from pydantic import ValidationError
 import typer
 
 from .approval import AnalysisApproval, PlanReview, StalePlanError
+from .analyst import investigation_error_hint
 from .models import ModelConfig
-from .pipeline import ReportProgress
+from .pipeline import ReportProgress, save_report
 from .report import _text, render_report_data
+from .repository import RepositoryCloneError
 from .request import AnalysisMode, build_github_request
 
 
@@ -30,6 +34,7 @@ class _ReviewState:
 
     review: PlanReview
     form: Form
+    session: str
 
 
 def _session_id(request: gr.Request) -> str:
@@ -66,19 +71,38 @@ def _plan_markdown(review: PlanReview, plan: tuple[dict[str, str], ...] | None) 
 
 def _error_text(error: Exception) -> str:
     """Show useful validation messages without exposing provider response payloads."""
+    if isinstance(error, RepositoryCloneError):
+        return "Could not clone the GitHub repository. Check the URL, public access, branch name, and connection."
+    if hint := investigation_error_hint(error):
+        return hint
     if isinstance(error, ValidationError):
         return _text(error.errors(include_input=False)[0]["msg"].removeprefix("Value error, "))
-    if isinstance(error, (ValueError, OSError)):
+    if isinstance(error, ValueError):
         return _text(str(error))
     return f"The request stopped ({type(error).__name__})."
+
+
+def _remove_downloads(directory: TemporaryDirectory | None) -> None:
+    """Remove the files owned by one report without touching another session's downloads."""
+    if directory is not None:
+        directory.cleanup()
 
 
 def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) -> gr.Blocks:
     """Build the repository form and connect its review controls to the approval workflow."""
     workflow = workflow if workflow is not None else AnalysisApproval()
+
+    def discard_expired_review(state: _ReviewState | None) -> None:
+        """Release the planning checkpoint if the exact review has expired."""
+        if state is not None:
+            try:
+                workflow.cancel(state.session, thread_id=state.review.thread_id, interrupt_id=state.review.interrupt_id)
+            except StalePlanError:
+                pass
+
     with gr.Blocks(title="Repository Analyst", analytics_enabled=False) as app:
-        review_state = gr.State()
-        report_state = gr.State()
+        review_state = gr.State(delete_callback=discard_expired_review)
+        report_state = gr.State(delete_callback=_remove_downloads)
         revision_key = gr.Textbox(visible=False, elem_id="plan-revision")
 
         gr.Markdown("# Repository Analyst")
@@ -107,10 +131,14 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
             visible=False, elem_id="analysis-report", container=True, padding=True, buttons=["copy"],
             latex_delimiters=[],
         )
+        downloads = gr.File(label="Report downloads", file_count="multiple", interactive=False,
+                            visible=False, elem_id="report-downloads")
+        download_cache = Path(downloads.GRADIO_CACHE)
+        download_error = gr.Markdown(elem_id="download-error")
         form_inputs = [repo, branch, mode, task]
         decision_inputs = [review_state, revision_key, *form_inputs]
         outputs = [*form_inputs, submit, plan, status, input_error, feedback, approve, revise, cancel,
-                   review_error, review_state, report_state, revision_key, report_viewer]
+                   review_error, review_state, report_state, revision_key, report_viewer, downloads, download_error]
 
         def show(
             message: str, *, state: _ReviewState | None = None, busy: bool = False, reviewable: bool = False,
@@ -127,11 +155,16 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
                 review_state: state if reviewable else None,
                 revision_key: state.review.interrupt_id if reviewable and state else "",
                 report_viewer: gr.update(value="", visible=False),
+                downloads: gr.update(value=None, visible=False), download_error: "",
             })
             return updates
 
-        def propose(repository_url: str, branch_name: str, analysis_mode: AnalysisMode, focus: str, request: gr.Request):
+        def propose(
+            repository_url: str, branch_name: str, analysis_mode: AnalysisMode, focus: str,
+            previous_report: TemporaryDirectory | None, request: gr.Request,
+        ):
             """Validate the submitted form, then show the resulting plan at its approval pause."""
+            _remove_downloads(previous_report)
             session = _session_id(request)
             workflow.invalidate(session)
             form = (repository_url, branch_name, analysis_mode, focus)
@@ -150,7 +183,7 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
             except Exception as error:
                 yield {**show("Planning stopped."), input_error: _error_text(error)}
             else:
-                yield show("Awaiting approval", state=_ReviewState(pending, form), reviewable=True)
+                yield show("Awaiting approval", state=_ReviewState(pending, form, session), reviewable=True)
 
         def change_plan(
             state: _ReviewState | None, revision: str, repository_url: str, branch_name: str,
@@ -175,7 +208,7 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
             except Exception as error:
                 yield {**show("Planning stopped."), review_error: _error_text(error)}
             else:
-                yield show("Awaiting approval", state=_ReviewState(updated, form), reviewable=True)
+                yield show("Awaiting approval", state=_ReviewState(updated, form, current.session), reviewable=True)
 
         def approve_plan(
             state: _ReviewState | None, revision: str, repository_url: str, branch_name: str,
@@ -216,11 +249,29 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
                 message = "Analysis completed." if data.status == "completed" else "Analysis incomplete."
                 if data.reason:
                     message += f" {_text(data.reason)}"
-                yield {
+                result = {
                     **show(message, state=current, steps=data.plan),
-                    report_state: event,
                     report_viewer: gr.update(value=render_report_data(data, narrative=narrative), visible=True),
                 }
+                directory = None
+                try:
+                    download_cache.mkdir(parents=True, exist_ok=True)
+                    # Export directly into Gradio's cache so identical diagrams from two runs use separate files.
+                    directory = TemporaryDirectory(dir=download_cache, prefix="repo-analyst-report-")
+                    output = Path(directory.name) / "report.md"
+                    artifacts = save_report(output, data, narrative, include_png=False)
+                except OSError:
+                    _remove_downloads(directory)
+                    yield {**result, download_error: "Could not save report downloads."}
+                else:
+                    saved = [output.with_name(item.filename) for item in artifacts if item.status == "saved"]
+                    failed = [item.label for item in artifacts if item.status == "failed"]
+                    yield {
+                        **result,
+                        report_state: directory,
+                        downloads: gr.update(value=[str(path) for path in (output, *saved)], visible=True),
+                        download_error: f"Could not save {', '.join(failed)}." if failed else "",
+                    }
 
         def cancel_plan(
             state: _ReviewState | None, revision: str, repository_url: str, branch_name: str,
@@ -234,8 +285,9 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
                 return {review_error: _error_text(error)}
             return show("Plan canceled.")
 
-        def invalidate_plan(request: gr.Request) -> dict:
+        def invalidate_plan(previous_report: TemporaryDirectory | None, request: gr.Request) -> dict:
             """Clear pending approval and previous results when the user changes the scope."""
+            _remove_downloads(previous_report)
             workflow.invalidate(_session_id(request))
             return show("Propose a plan for the updated scope.")
 
@@ -244,11 +296,11 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
             if request.session_hash:
                 workflow.invalidate(request.session_hash)
 
-        submit.click(propose, form_inputs, outputs, api_name="propose_plan", show_progress="hidden")
+        submit.click(propose, [*form_inputs, report_state], outputs, api_name="propose_plan", show_progress="hidden")
         approve.click(approve_plan, decision_inputs, outputs, api_name="approve_plan", show_progress="hidden")
         revise.click(change_plan, [*decision_inputs, feedback], outputs, api_name="revise_plan", show_progress="hidden")
         cancel.click(cancel_plan, decision_inputs, outputs, api_name="cancel_plan", queue=False)
-        gr.on([component.input for component in form_inputs], invalidate_plan, outputs=outputs,
+        gr.on([component.input for component in form_inputs], invalidate_plan, inputs=report_state, outputs=outputs,
               api_name="change_scope", queue=False, show_progress="hidden")
         app.unload(close_session)
     return app.queue()
@@ -256,7 +308,7 @@ def build_ui(model: ModelConfig, *, workflow: AnalysisApproval | None = None) ->
 
 def main(
     provider: Annotated[str, typer.Option(help="Model provider, openai or ollama.")],
-    model: Annotated[str, typer.Option(help="Provider model name.")],
+    model: Annotated[str | None, typer.Option(help="Provider model name. OpenAI defaults to gpt-6-luna.")] = None,
     port: Annotated[int | None, typer.Option(help="Local port for the Gradio app.")] = None,
 ) -> None:
     """Launch the multi-agent approval app on the local loopback address."""

@@ -14,7 +14,7 @@ from .request import AnalysisRequest
 def analyze(
     repo: Annotated[str, typer.Option(help="Local directory or public HTTPS GitHub URL.")],
     provider: Annotated[str, typer.Option(help="Model provider, openai or ollama.")],
-    model: Annotated[str, typer.Option(help="Provider model name.")],
+    model: Annotated[str | None, typer.Option(help="Provider model name. OpenAI defaults to gpt-6-luna.")] = None,
     branch: Annotated[str | None, typer.Option(help="Branch to check out.")] = None,
     mode: Annotated[str | None, typer.Option(help="full, architecture, security, quality, testing, or custom.")] = None,
     task: Annotated[str | None, typer.Option(help="Custom task or focus within a named mode.")] = None,

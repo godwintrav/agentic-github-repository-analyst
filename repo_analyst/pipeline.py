@@ -108,28 +108,31 @@ def generate_report(
 
 
 def _save_diagram(
-    output: Path, kind: str, diagram: Flowchart | SequenceDiagram | None,
-) -> tuple[ReportArtifact, ReportArtifact]:
-    """Save available diagram files and record outcomes for both report formats."""
+    output: Path, kind: str, diagram: Flowchart | SequenceDiagram | None, *, include_png: bool,
+) -> tuple[ReportArtifact, ...]:
+    """Save the Mermaid source and optionally render a companion PNG."""
     mermaid_path = output.with_name(f"{output.stem}.{kind}.mmd")
-    png_path = mermaid_path.with_suffix(".png")
     mermaid_label = f"{kind.capitalize()} Mermaid"
+    unavailable = "No validated diagram was available."
+    if diagram is None:
+        mermaid_artifact = ReportArtifact(mermaid_label, mermaid_path.name, "unavailable", unavailable)
+    else:
+        try:
+            with mermaid_path.open("x", encoding="utf-8") as handle:
+                handle.write(diagram.mermaid)
+        except OSError as exc:
+            mermaid_artifact = ReportArtifact(mermaid_label, mermaid_path.name, "failed", redact_source(str(exc)))
+        else:
+            mermaid_artifact = ReportArtifact(mermaid_label, mermaid_path.name, "saved")
+    if not include_png:
+        return (mermaid_artifact,)
+
+    png_path = mermaid_path.with_suffix(".png")
     png_label = f"{kind.capitalize()} PNG"
     if diagram is None:
-        reason = "No validated diagram was available."
-        return (
-            ReportArtifact(mermaid_label, mermaid_path.name, "unavailable", reason),
-            ReportArtifact(png_label, png_path.name, "unavailable", reason),
-        )
-    try:
-        with mermaid_path.open("x", encoding="utf-8") as handle:
-            handle.write(diagram.mermaid)
-    except OSError as exc:
-        return (
-            ReportArtifact(mermaid_label, mermaid_path.name, "failed", redact_source(str(exc))),
-            ReportArtifact(png_label, png_path.name, "unavailable", "Mermaid source export failed."),
-        )
-    mermaid_artifact = ReportArtifact(mermaid_label, mermaid_path.name, "saved")
+        return mermaid_artifact, ReportArtifact(png_label, png_path.name, "unavailable", unavailable)
+    if mermaid_artifact.status == "failed":
+        return mermaid_artifact, ReportArtifact(png_label, png_path.name, "unavailable", "Mermaid source export failed.")
     try:
         png = render_sequence_png(diagram) if isinstance(diagram, SequenceDiagram) else render_flowchart_png(diagram)
         with png_path.open("xb") as handle:
@@ -140,7 +143,7 @@ def _save_diagram(
 
 
 def save_report(
-    output: Path, data: ReportData, narrative: ReportNarrative | None,
+    output: Path, data: ReportData, narrative: ReportNarrative | None, *, include_png: bool = True,
 ) -> tuple[ReportArtifact, ...]:
     """Write a new report and return companion file outcomes to the caller."""
     json_path = output.with_suffix(".json")
@@ -151,8 +154,8 @@ def save_report(
         if data.agent == AgentVariant.MULTI and (
             "architecture" in data.categories or any(item.name == "architecture" for item in data.specialists)
         ):
-            artifacts.extend(_save_diagram(output, "architecture", data.diagrams.flowchart))
-            artifacts.extend(_save_diagram(output, "sequence", data.diagrams.sequence))
+            artifacts.extend(_save_diagram(output, "architecture", data.diagrams.flowchart, include_png=include_png))
+            artifacts.extend(_save_diagram(output, "sequence", data.diagrams.sequence, include_png=include_png))
         json_artifact = ReportArtifact("JSON report", json_path.name, "saved")
         payload = data.to_dict()
         payload["narrative"] = narrative.model_dump(mode="json") if narrative is not None else None

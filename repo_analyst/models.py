@@ -19,7 +19,10 @@ class ModelConfig(BaseModel):
 
 
 def create_chat_model(
-    config: ModelConfig | None = None, *, model: BaseChatModel | None = None
+    config: ModelConfig | None = None,
+    *,
+    model: BaseChatModel | None = None,
+    max_output_tokens: int | None = None,
 ) -> BaseChatModel:
     """Use an injected model or construct the configured provider client."""
     if model is not None:
@@ -30,5 +33,9 @@ def create_chat_model(
         api_key = get_settings().openai_api_key
         if api_key is None or not api_key.get_secret_value().strip():
             raise ValueError("Set OPENAI_API_KEY in .env or the environment to use the OpenAI provider.")
-        return ChatOpenAI(model=config.name, timeout=config.timeout, api_key=api_key)
-    return ChatOllama(model=config.name, client_kwargs={"timeout": config.timeout})
+        return ChatOpenAI(
+            model=config.name, timeout=config.timeout, api_key=api_key, max_tokens=max_output_tokens,
+        )
+    return ChatOllama(
+        model=config.name, client_kwargs={"timeout": config.timeout}, num_predict=max_output_tokens,
+    )

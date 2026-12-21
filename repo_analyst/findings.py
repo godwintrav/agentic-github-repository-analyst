@@ -43,9 +43,21 @@ class AnalysisDraft(BaseModel):
 
 
 @dataclass(frozen=True)
+class ArchitectureCoverageResult:
+    """Record the validation outcome for one architecture coverage requirement."""
+
+    topic: str
+    status: Literal["covered", "not_applicable", "missing"]
+    detail: str
+    references: tuple[SourceRange, ...] = ()
+
+
+@dataclass(frozen=True)
 class DelegationResult:
     """Record the outcome of one specialist call and retain its draft when available."""
 
     specialist: str
     draft: AnalysisDraft | None = None
     error: str | None = None
+    architecture_coverage: tuple[ArchitectureCoverageResult, ...] = ()
+    gaps: tuple[str, ...] = ()

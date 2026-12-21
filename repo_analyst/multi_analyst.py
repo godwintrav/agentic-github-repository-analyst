@@ -20,9 +20,10 @@ from langgraph.types import Command
 from .analyst import AnalysisResult, _analysis_middleware, run_analysis
 from .deep_analyst import _build_deep_agent
 from .findings import AnalysisDraft, DelegationResult
+from .report import verify_architecture_coverage
 from .repository_tools import RepositoryRun
 from .request import AnalysisRequest
-from .specialists import ArchitectureDraft, build_specialists
+from .specialists import ArchitectureDraft, ArchitectureReviewDraft, build_specialists
 
 
 @after_agent
@@ -59,11 +60,13 @@ def run_multi_analysis(
     if min(specialist_model_call_limit, specialist_tool_call_limit, specialist_attempt_limit) < 1:
         raise ValueError("Specialist call and attempt limits must be positive.")
 
-    specialists = build_specialists(run)
+    enforce_architecture_coverage = request.mode == "architecture"
+    architecture_schema = ArchitectureReviewDraft if enforce_architecture_coverage else ArchitectureDraft
+    specialists = build_specialists(run, architecture_schema=architecture_schema)
     required = {specialists[category]["name"] for category in request.categories}
     selected = [spec for spec in specialists.values() if not required or spec["name"] in required]
     schemas = {
-        spec["name"]: ArchitectureDraft if spec["name"] == "architecture" else AnalysisDraft
+        spec["name"]: architecture_schema if spec["name"] == "architecture" else AnalysisDraft
         for spec in selected
     }
     for spec in selected:
@@ -76,8 +79,21 @@ def run_multi_analysis(
         spec["system_prompt"] += (
             "\nThe coordinator manages the plan. Start with read_repository_file on any files "
             "named in the delegated task. Supply the path alone for short files. "
-            "Once the requested evidence is available, return the structured draft immediately."
+            "Once you have investigated the requested scope, return the structured draft."
         )
+        if enforce_architecture_coverage and spec["name"] == "architecture":
+            spec["system_prompt"] += (
+                "\nBegin at the requested or primary entry point and follow calls into their implementations, "
+                "including storage and external integrations where present. Fill all four coverage fields "
+                "using source returned by read_repository_file. Describe how users or jobs enter the system "
+                "in entry_points, the responsibilities of major subsystems in components, a representative call "
+                "chain in execution_path, and storage or external services in boundaries. For observed and "
+                "not_applicable assessments, explain what the cited source shows and include its references. "
+                "For unresolved assessments, "
+                "describe the missing evidence and include any relevant source already read. Give the next "
+                "reader a concrete account of each layer's role and how control or data passes between them. "
+                "After a follow-up, return the complete checklist and retain previously supported evidence."
+            )
 
     outcomes: list[DelegationResult] = []
     attempts: Counter[str] = Counter()
@@ -86,7 +102,11 @@ def run_multi_analysis(
     def incomplete_delegation(*, include_exhausted: bool = False) -> str | None:
         """Describe outstanding work, omitting exhausted retries during model calls."""
         with lock:
-            successful = {outcome.specialist for outcome in outcomes if outcome.draft is not None}
+            successful = {outcome.specialist for outcome in outcomes if outcome.draft is not None and not outcome.gaps}
+            architecture_gaps = next(
+                (outcome.gaps for outcome in reversed(outcomes) if outcome.specialist == "architecture" and outcome.gaps),
+                (),
+            )
             attempted = set(attempts)
             exhausted = {name for name, count in attempts.items() if count >= specialist_attempt_limit}
         missing = (required or attempted) - successful
@@ -94,10 +114,13 @@ def run_multi_analysis(
         if not include_exhausted:
             missing -= exhausted
         elif failed:
-            return (
+            reason = (
                 "Specialist investigations incomplete: " + ", ".join(sorted(missing))
                 + ". Attempt limit reached for: " + ", ".join(sorted(failed)) + "."
             )
+            if "architecture" in failed and architecture_gaps:
+                reason += " Unresolved architecture coverage: " + " ".join(architecture_gaps)
+            return reason
         if missing:
             outstanding = "Finish investigations with these specialists: " + ", ".join(sorted(missing)) + "."
             untried = missing - attempted
@@ -128,6 +151,14 @@ def run_multi_analysis(
                     tool_call_id=call["id"], status="error",
                 )
             attempts[name] += 1
+            previous_gaps = next(
+                (outcome.gaps for outcome in reversed(outcomes) if outcome.specialist == name and outcome.gaps),
+                (),
+            )
+        if previous_gaps and isinstance(call["args"].get("description"), str):
+            args = dict(call["args"])
+            args["description"] += "\nFollow up on these verified coverage gaps: " + " ".join(previous_gaps)
+            tool_request = tool_request.override(tool_call={**call, "args": args})
         try:
             response = handler(tool_request)
             if isinstance(response, Command):
@@ -140,13 +171,23 @@ def run_multi_analysis(
             if message.status == "error":
                 raise ValueError("The delegation failed.")
             draft = schemas[name].model_validate_json(message.content)
+            architecture_coverage, gaps = (), ()
+            if isinstance(draft, ArchitectureReviewDraft):
+                architecture_coverage, gaps = verify_architecture_coverage(draft, run.coverage(), run.explorer)
         except Exception as exc:
             error = f"{name} investigation failed ({type(exc).__name__})."
             with lock:
                 outcomes.append(DelegationResult(specialist=name, error=error))
             return ToolMessage(error, tool_call_id=call["id"], status="error")
         with lock:
-            outcomes.append(DelegationResult(specialist=name, draft=draft))
+            outcomes.append(DelegationResult(
+                specialist=name, draft=draft, architecture_coverage=architecture_coverage, gaps=gaps,
+            ))
+        if gaps:
+            return ToolMessage(
+                "Architecture draft retained as partial. Follow up on these coverage gaps: " + " ".join(gaps),
+                tool_call_id=call["id"], status="error",
+            )
         return response
 
     def build_coordinator(run: RepositoryRun, model: BaseChatModel, *, model_call_limit: int, tool_call_limit: int):

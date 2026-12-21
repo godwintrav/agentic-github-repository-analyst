@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import shutil
+from unittest.mock import Mock
 
 import pytest
 import typer
@@ -8,15 +9,17 @@ from typer.testing import CliRunner
 from deepagents import create_deep_agent
 from langchain.messages import AIMessage, ToolMessage
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_openai import ChatOpenAI
 
 from repo_analyst import __main__ as cli
 from repo_analyst.analyst import build_analyst, run_analysis
 from repo_analyst.deep_analyst import build_deep_analyst
 from repo_analyst.multi_analyst import run_multi_analysis
 from repo_analyst.report import render_report
+from repo_analyst.report_writer import ReportNarrative
 from repo_analyst.repository_tools import open_repository_run
 from repo_analyst.request import AnalysisRequest
-from repo_analyst.specialists import ArchitectureDraft, build_specialists
+from repo_analyst.specialists import ArchitectureDraft, ArchitectureReviewDraft, build_specialists
 
 
 class ScriptedAnalyst(FakeMessagesListChatModel):
@@ -66,6 +69,7 @@ def test_agent_returns_plan_and_structured_draft(git_repo, builder, reader):
     }""")
     model = ScriptedAnalyst(responses=[*_analysis_turns(reader), response], profile={"structured_output": True})
     request = AnalysisRequest(repo=git_repo, mode="architecture")
+    response.usage_metadata = {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150}
 
     with open_repository_run(request) as run:
         result = run_analysis(request, run, model=model, agent_builder=builder)
@@ -75,8 +79,34 @@ def test_agent_returns_plan_and_structured_draft(git_repo, builder, reader):
     assert result.draft.findings[0].evidence == "message = 'main'"
     assert result.plan == [{"content": "Read source", "status": "completed"}]
     assert result.coverage["files"]["source.py"]["lines_by_tool"] == {"read_file": [1]}
+    metrics = result.investigation_metrics
+    assert metrics.model_calls == 4 and metrics.tool_calls == 3
+    assert metrics.model_calls_with_token_usage == 1
+    assert metrics.token_usage == {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150}
+    assert "Usage reported for 1 of 4 model calls" in markdown
     assert "Findings with verified citations: 1. Excluded: 0." in markdown
     assert "message = 'main'" in markdown
+
+
+def test_metrics_count_model_failure(git_repo, monkeypatch):
+    """Retain invocation and failure counts when the provider stops the investigation."""
+
+    def timeout(self, messages, **kwargs):
+        """Raise a provider error before the first response."""
+        raise TimeoutError
+
+    monkeypatch.setattr(ScriptedAnalyst, "_generate", timeout)
+    request = AnalysisRequest(repo=git_repo)
+    model = ScriptedAnalyst(responses=[])
+    with open_repository_run(request) as run:
+        result = run_analysis(request, run, model=model)
+
+    assert result.status == "incomplete"
+    assert result.reason == "Agent execution stopped (TimeoutError)."
+    assert result.investigation_metrics.model_calls == 1
+    assert result.investigation_metrics.failed_model_calls == 1
+    assert result.investigation_metrics.tool_calls == 0
+    assert result.investigation_metrics.token_usage is None
 
 
 def test_deep_agents_task_returns_cited_architecture_draft(git_repo):
@@ -87,10 +117,16 @@ def test_deep_agents_task_returns_cited_architecture_draft(git_repo):
         "severity": "informational", "confidence": "high", "description": "The module defines a message.",
         "impact": "The module owns this value.", "recommendation": "Document the module responsibility.",
     }
+    reference = {key: value for key, value in citation.items() if key != "evidence"}
     diagram = {
-        "nodes": [{"id": "Source", "label": "Source"}, {"id": "Message", "label": "Message"}],
-        "edges": [{"source": "Source", "target": "Message", "label": None}],
-        "citations": [{k: v for k, v in citation.items() if k != "evidence"} | {"element": "Source --> Message"}],
+        "nodes": [
+            {"id": "Source", "label": "Source", "source_reference": reference},
+            {"id": "Message", "label": "Message", "source_reference": reference},
+        ],
+        "edges": [{
+            "source": "Source", "target": "Message", "label": None,
+            "source_reference": reference,
+        }],
         "sequence": [],
     }
     model = ScriptedAnalyst(
@@ -128,6 +164,38 @@ def test_deep_agents_task_returns_cited_architecture_draft(git_repo):
     assert received.diagram.model_dump() == diagram
 
 
+def test_openai_architecture_schema_requires_checklist_and_attached_evidence(git_repo):
+    """Verify the OpenAI request uses bare refs and requires coverage and diagram evidence."""
+    request = AnalysisRequest(repo=git_repo, mode="architecture")
+    model = ChatOpenAI(model="gpt-5.4-mini", api_key="fixture")
+    with open_repository_run(request) as run:
+        specialist = build_specialists(run, architecture_schema=ArchitectureReviewDraft)["architecture"]
+        response_format = specialist["response_format"].to_model_kwargs()
+        bound = model.bind_tools(specialist["tools"], **response_format)
+
+    contract = bound.kwargs["response_format"]["json_schema"]
+    assert contract["strict"] is True
+    schema = contract["schema"]
+    pending = [schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if "$ref" in node:
+                assert set(node) == {"$ref"}, node
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+
+    assert "coverage" in schema["required"]
+    checklist = schema["$defs"]["ArchitectureChecklist"]
+    assert set(checklist["required"]) == {"entry_points", "components", "execution_path", "boundaries"}
+    diagram = schema["$defs"]["ArchitectureDiagram"]
+    assert "citations" not in diagram["properties"]
+    for collection in ("nodes", "edges"):
+        definition = diagram["properties"][collection]["items"]["$ref"].rsplit("/", 1)[-1]
+        assert "source_reference" in schema["$defs"][definition]["required"]
+
+
 @pytest.mark.parametrize(
     ("mode", "names"),
     [
@@ -146,6 +214,15 @@ def test_multi_agent_routes_by_mode(git_repo, mode, names):
     turns = [first]
     for name in names:
         child = {**response, "diagram": None} if name == "architecture" else response
+        if mode == "architecture":
+            child["coverage"] = {
+                topic: {
+                    "status": "observed" if topic == "components" else "not_applicable",
+                    "detail": "The fixture consists of a module-level literal and has no cross-component runtime.",
+                    "references": [{"file_path": "source.py", "start_line": 1, "end_line": 1}],
+                }
+                for topic in ("entry_points", "components", "execution_path", "boundaries")
+            }
         turns.extend([
             _tool_call("task", name, {"subagent_type": name, "description": "Read the fixture."}),
             _tool_call("read_repository_file", f"read-{name}", {"path": "source.py"}),
@@ -160,6 +237,9 @@ def test_multi_agent_routes_by_mode(git_repo, mode, names):
     assert tuple(outcome.specialist for outcome in result.delegations) == names
     assert all(outcome.draft is not None for outcome in result.delegations)
     assert result.coverage["file_count"] == 1
+    assert result.investigation_metrics.model_calls == 3 + 3 * len(names)
+    assert result.investigation_metrics.tool_calls == 2 + 2 * len(names)
+    assert result.investigation_metrics.token_usage is None
     if mode == "custom":
         assert "task" not in model.tool_choices
         assert "write_todos" not in model.tool_choices
@@ -214,19 +294,40 @@ def test_delegated_cli_saves_cited_architecture_artifacts(tmp_path, monkeypatch)
     }
     mermaid = (
         'flowchart LR\n    node_1["Entry point"]\n    node_2["Readiness service"]\n'
-        '    node_1 --> node_2'
+        '    node_1 -->|"Call readiness()"| node_2'
     )
     draft = {"summary": "app.py calls the readiness service in service.py.", "findings": [finding], "limitations": []}
+    coverage = {
+        topic: {
+            "status": "not_applicable" if topic == "boundaries" else "observed",
+            "detail": detail,
+            "references": [{"file_path": path, "start_line": line, "end_line": line}],
+        }
+        for topic, detail, path, line in [
+            ("entry_points", "main() is the module entry point.", "app.py", 6),
+            ("components", "The service module defines readiness().", "service.py", 4),
+            ("execution_path", "The app invokes readiness().", "app.py", 8),
+            ("boundaries", "The service returns a literal and performs no I/O.", "service.py", 6),
+        ]
+    }
     first, _, finished = _analysis_turns()
     model = ScriptedAnalyst(
         responses=[
             first,
             _tool_call("task", "architecture", {"subagent_type": "architecture", "description": "Trace the call."}),
             _tool_call("read_repository_file", "entry", {"path": "app.py"}),
+            AIMessage(content=json.dumps({**draft, "diagram": None, "coverage": coverage})),
+            _tool_call("task", "follow-up", {"subagent_type": "architecture", "description": "Fill the coverage gaps."}),
             _tool_call("read_repository_file", "service", {"path": "service.py"}),
             AIMessage(content=json.dumps({**draft, "diagram": {
-                "nodes": [{"id": "App", "label": "Entry point"}, {"id": "Service", "label": "Readiness service"}],
-                "edges": [{"source": "App", "target": "Service", "label": None}],
+                "nodes": [
+                    {"id": "App", "label": "Entry point", "source_reference": coverage["entry_points"]["references"][0]},
+                    {"id": "Service", "label": "Readiness service", "source_reference": coverage["components"]["references"][0]},
+                ],
+                "edges": [{
+                    "source": "App", "target": "Service", "label": "Call readiness()",
+                    "source_reference": {"file_path": "app.py", "start_line": 8, "end_line": 8},
+                }],
                 "sequence": [
                     {
                         "source": "App", "target": "Service", "label": "Call readiness()", "is_return": False,
@@ -237,11 +338,7 @@ def test_delegated_cli_saves_cited_architecture_artifacts(tmp_path, monkeypatch)
                         "file_path": "service.py", "start_line": 6, "end_line": 6,
                     },
                 ],
-                "citations": [
-                {"file_path": "app.py", "start_line": 8, "end_line": 8, "element": "App"},
-                {"file_path": "service.py", "start_line": 4, "end_line": 4, "element": "Service"},
-                {"file_path": "app.py", "start_line": 8, "end_line": 8, "element": "App --> Service"},
-            ]}})),
+            }, "coverage": coverage})),
             finished,
             AIMessage(content=json.dumps({
                 **draft, "findings": [finding, {**finding, "title": "Unsupported path", "evidence": "return False"}],
@@ -255,27 +352,68 @@ def test_delegated_cli_saves_cited_architecture_artifacts(tmp_path, monkeypatch)
         return run_multi_analysis(request, run, model=model)
 
     monkeypatch.setattr(cli, "run_multi_analysis", run_scripted)
+    monkeypatch.setattr(cli, "write_report", Mock(return_value=ReportNarrative(
+        overview=["The application calls a readiness service."],
+        sections=[
+            {
+                "heading": "System components", "paragraphs": ["app.py calls the readiness service in service.py."],
+                "finding_ids": ["F001"], "diagram_ids": ["architecture"],
+            },
+            {
+                "heading": "How readiness works", "paragraphs": ["The service returns the readiness message."],
+                "finding_ids": ["F001"], "diagram_ids": ["sequence", "architecture"],
+            },
+        ],
+    )))
     app = typer.Typer()
     app.command()(cli.analyze)
-    output = tmp_path / "report.md"
+    output = tmp_path / "report (overview).md"
     result = CliRunner().invoke(app, [
         "--repo", str(fixture), "--mode", "architecture", "--agent", "multi",
         "--provider", "openai", "--model", "test", "--output", str(output),
     ])
     assert result.exit_code == 0, result.output
     markdown = output.read_text()
+    assert "## Architecture coverage" in markdown
+    assert "Cross-component execution path (covered)" in markdown
+    assert any(
+        "Follow up on these coverage gaps" in message.content and "service.py" in message.content
+        for message in model.tool_history
+    )
     assert "Findings with verified citations: 1. Excluded: 1." in markdown
     assert "Entry point calls the readiness service" in markdown
     assert "Unsupported path" not in markdown
     assert "app.py calls the readiness service in service.py." in markdown
-    assert chr(96) * 3 + "mermaid\n" + mermaid in markdown
-    assert output.with_suffix(".architecture.mmd").read_text().startswith(mermaid + "\n")
+    flowchart = output.with_suffix(".architecture.mmd").read_text()
+    assert flowchart.startswith(mermaid + "\n")
+    assert f"\n```mermaid\n{flowchart}```\n" in markdown
     assert "classDef component" in markdown
     sequence = output.with_suffix(".sequence.mmd").read_text()
     assert sequence.startswith("sequenceDiagram\n")
     assert "participant_1->>participant_2: Call readiness()" in sequence
     assert "participant_2-->>participant_1: Return ready" in sequence
-    assert sequence in markdown
+    assert f"\n```mermaid\n{sequence}```\n" in markdown
+    assert markdown.count(chr(96) * 3 + "mermaid") == 2
+    assert "![Architecture diagram]" not in markdown
+    assert "![Execution sequence]" not in markdown
+    assert "<details>" not in markdown
+    assert markdown.index("## System components") < markdown.index("### Architecture diagram")
+    assert markdown.index("### Architecture diagram") < markdown.index("## How readiness works")
+    assert markdown.index("## How readiness works") < markdown.index("### Execution sequence")
+    assert markdown.index("### Execution sequence") < markdown.index("## Findings")
+    payload = json.loads(output.with_suffix(".json").read_text())
+    assert payload["status"] == "completed"
+    assert payload["provider"] == "openai" and payload["model"] == "test"
+    assert payload["investigation_metrics"]["model_calls"] > 0
+    assert payload["report_writer_metrics"]["tool_calls"] == 0
+    assert payload["findings"][0]["finding"]["title"] == "Entry point calls the readiness service"
+    assert payload["rejected"] == {"Excerpt did not match the cited source": 1}
+    assert set(payload["coverage"]["files"]) == {"app.py", "service.py"}
+    assert {item["element"] for item in payload["diagrams"]["flowchart_citations"]} == {
+        "App", "Service", "App --> Service",
+    }
+    assert payload["diagrams"]["sequence"]["mermaid"] == sequence
+    assert payload["narrative"]["sections"][1]["diagram_ids"] == ["sequence", "architecture"]
     if shutil.which("dot"):
         assert output.with_suffix(".architecture.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         assert output.with_suffix(".sequence.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
@@ -309,6 +447,45 @@ def test_multi_agent_stops_retrying_an_exhausted_specialist(git_repo):
     assert any("reached its attempt limit" in message.content for message in model.tool_history)
     assert result.coverage["file_count"] == 1
     assert result.draft is not None
+
+
+def test_architecture_stays_incomplete_when_follow_up_has_no_trace(git_repo):
+    """Retain inspected source and identify gaps after both architecture attempts."""
+    first, _, finished = _analysis_turns()
+    child = {
+        "summary": "A partial review.", "findings": [], "limitations": [], "diagram": None,
+        "coverage": {
+            topic: {"status": "unresolved", "detail": "The source did not establish this topic.", "references": []}
+            for topic in ("entry_points", "components", "execution_path", "boundaries")
+        },
+    }
+    child["coverage"]["components"] = {
+        "status": "observed", "detail": "The module defines a message.",
+        "references": [{"file_path": "source.py", "start_line": 1, "end_line": 1}],
+    }
+    turns = [first]
+    for attempt in (1, 2):
+        turns.extend([
+            _tool_call("task", f"attempt-{attempt}", {"subagent_type": "architecture", "description": "Review source."}),
+            _tool_call("read_repository_file", f"read-{attempt}", {"path": "source.py"}),
+            AIMessage(content=json.dumps(child)),
+        ])
+    turns.extend([
+        finished, AIMessage(content='{"summary":"Partial review.","findings":[],"limitations":["Trace incomplete."]}'),
+    ])
+    model = ScriptedAnalyst(responses=turns, profile={"structured_output": True})
+    request = AnalysisRequest(repo=git_repo, mode="architecture")
+    with open_repository_run(request) as run:
+        result = run_multi_analysis(request, run, model=model)
+        markdown = render_report(request, result, run.explorer)
+
+    assert result.status == "incomplete"
+    assert "Unresolved architecture coverage" in result.reason
+    assert "Cross-component execution path" in result.reason
+    assert len(result.delegations) == 2
+    assert all(outcome.draft is not None for outcome in result.delegations)
+    assert "Main components (covered)" in markdown
+    assert "Cross-component execution path (missing)" in markdown
 
 
 def test_targeted_multi_agent_rejects_another_specialist(git_repo):
@@ -462,6 +639,8 @@ def test_full_analysis_renders_only_supported_fixture_findings():
         "write_todos", "read_file", "read_file", "read_file", "write_todos",
     ]
     assert "beyond the end" in model.tool_history[1].content
+    assert result.investigation_metrics.tool_calls == 5
+    assert result.investigation_metrics.failed_tool_calls == 1
     assert result.plan[0]["status"] == "completed"
     assert set(result.coverage["files"]) == {"app.py", "check_app.py"}
     assert "Findings with verified citations: 2. Excluded: 1." in markdown

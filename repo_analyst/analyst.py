@@ -22,6 +22,7 @@ from langchain.messages import SystemMessage
 from langgraph.graph.state import CompiledStateGraph
 
 from .findings import AnalysisDraft, DelegationResult
+from .metrics import MeasurePhase, PhaseMetrics
 from .models import create_chat_model
 from .redaction import redact_source
 from .repository_tools import RepositoryRun
@@ -52,6 +53,7 @@ class AnalysisResult:
     plan: list[dict[str, str]]
     coverage: dict
     delegations: tuple[DelegationResult, ...] = ()
+    investigation_metrics: PhaseMetrics | None = None
 
 
 def _request_message(request: AnalysisRequest) -> str:
@@ -152,6 +154,7 @@ def run_analysis(
     agent_builder: Callable[..., CompiledStateGraph] = build_analyst,
 ) -> AnalysisResult:
     """Run either analyst builder with the same request, progress, and result handling."""
+    metrics = MeasurePhase()
     agent = agent_builder(
         run,
         create_chat_model(request.model, model=model),
@@ -163,7 +166,7 @@ def run_analysis(
     try:
         for state in agent.stream(
             {"messages": [{"role": "user", "content": _request_message(request)}]},
-            config={"recursion_limit": 8 * model_call_limit + 16},
+            config={"recursion_limit": 8 * model_call_limit + 16, "callbacks": [metrics]},
             stream_mode="values",
         ):
             pass
@@ -191,4 +194,5 @@ def run_analysis(
         draft=draft,
         plan=plan,
         coverage=coverage,
+        investigation_metrics=metrics.snapshot(),
     )

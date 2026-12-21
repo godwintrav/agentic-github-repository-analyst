@@ -79,7 +79,7 @@ def build_flowchart(diagram: ArchitectureDiagram) -> Flowchart:
         if edge.source not in nodes or edge.target not in nodes:
             raise ValueError("A diagram connection references an unknown component.")
         label = " ".join(edge.label.split()) if edge.label else None
-        edge_label = f"|{_mermaid_label(label)}|" if label else ""
+        edge_label = f'|"{_mermaid_label(label)}"|' if label else ""
         lines.append(f"    {identifiers[edge.source]} -->{edge_label} {identifiers[edge.target]}")
         edges.append((edge.source, edge.target, label))
     for role, (background, border) in _COLORS.items():

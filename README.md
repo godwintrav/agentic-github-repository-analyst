@@ -26,9 +26,15 @@ uv run --locked python -m repo_analyst \
   --provider openai --model gpt-5.4-mini --agent multi --output architecture-report.md
 ```
 
-The architecture specialist describes the system’s components and, when supported by the source, one representative execution sequence. The report includes a styled left-to-right Mermaid flowchart and a separate Mermaid sequence diagram. Each view includes the source lines behind it.
+The `deep` and `multi` variants use a report writer to explain the verified findings in plain language. If the writer fails or has too little verified evidence, the CLI renders the verified data directly. Reports include findings, plan progress, coverage, and limitations, including for incomplete investigations.
 
-Saving the report exports `architecture-report.architecture.mmd` and `architecture-report.sequence.mmd` for the available views. With Graphviz on PATH, the CLI also renders matching PNGs locally.
+The architecture specialist maps the major components and, when supported by the source, one representative execution sequence. Each node, connection, and sequence step carries its own file and line reference. Reports embed both diagrams as Mermaid directly beside the relevant narrative and source citations.
+
+In `--agent multi --mode architecture`, the report includes a checklist for entry points, main components, a cross-component execution path, and storage or external boundaries. The coordinator uses one follow-up attempt by default when the cited source or diagram connections leave a gap. Remaining gaps make the analysis incomplete and appear in the report.
+
+Saving `architecture-report.md` also creates `architecture-report.json` with the findings, evidence, specialist outcomes, coverage, and artifact status. Available diagrams are saved as `architecture-report.architecture.mmd` and `architecture-report.sequence.mmd`. With Graphviz on PATH, the CLI also renders matching PNGs locally. The report lists which files were saved and why any companion file is missing.
+
+Both report formats include local timing and call counts for investigation and report writing. Investigation includes delegated model calls, planning, and tools. Report writing has its own metrics for `deep` and `multi`. Counts cover LangChain invocations and their errors, including recoverable repository tool errors. The reports show token totals for the calls that supplied usage. Phase timings exclude checkout, citation validation, and artifact export.
 
 ## Trace a CLI run with LangSmith
 
